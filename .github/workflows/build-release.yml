@@ -150,77 +150,7 @@ jobs:
           retention-days: 30
 
   # ───────────────────────────────────────────────────────────────────────────
-  # 2. Build for macOS (universal .app + DMG)
-  # ───────────────────────────────────────────────────────────────────────────
-  build-macos:
-    name: Build macOS
-    runs-on: macos-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ env.PYTHON_VERSION }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-
-      - name: Set up Deno
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller pillow
-
-      - name: Create placeholder icon (if missing)
-        run: |
-          python - <<'EOF'
-          from pathlib import Path
-          Path("assets").mkdir(exist_ok=True)
-          ico = Path("assets/icon.icns")
-          if not ico.exists():
-              try:
-                  from PIL import Image
-                  img = Image.new("RGBA", (512, 512), (139, 92, 246, 255))
-                  img.save("assets/icon_tmp.png")
-                  import subprocess
-                  subprocess.run(["iconutil", "-c", "icns", "--output", str(ico), "assets/icon_tmp.png"], check=False)
-              except Exception as e:
-                  print(f"Could not create icon: {e}")
-          EOF
-
-      - name: Build with PyInstaller
-        run: pyinstaller SealDesktop.spec --clean --noconfirm
-
-      - name: Create DMG
-        run: |
-          VERSION="${{ github.ref_name }}"
-          VERSION="${VERSION:-dev}"
-          hdiutil create \
-            -volname "${{ env.APP_NAME }}" \
-            -srcfolder "dist/SealDesktop.app" \
-            -ov -format UDZO \
-            "dist/${{ env.APP_NAME }}-${VERSION}-macos.dmg" || \
-          # Fallback: ZIP if DMG creation fails
-          zip -r "dist/${{ env.APP_NAME }}-${VERSION}-macos.zip" "dist/SealDesktop.app"
-
-      - name: Upload macOS build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-build
-          path: |
-            dist/${{ env.APP_NAME }}-*-macos.dmg
-            dist/${{ env.APP_NAME }}-*-macos.zip
-          if-no-files-found: warn
-          retention-days: 30
-
-  # ───────────────────────────────────────────────────────────────────────────
-  # 3. Build for Linux (AppImage + tar.gz)
+  # 2. Build for Linux (AppImage + tar.gz)
   # ───────────────────────────────────────────────────────────────────────────
   build-linux:
     name: Build Linux
@@ -317,11 +247,11 @@ jobs:
           retention-days: 30
 
   # ───────────────────────────────────────────────────────────────────────────
-  # 4. Create GitHub Release (only on version tags)
+  # 3. Create GitHub Release (only on version tags)
   # ───────────────────────────────────────────────────────────────────────────
   release:
     name: Publish Release
-    needs: [build-windows, build-macos, build-linux]
+    needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
 
@@ -361,7 +291,6 @@ jobs:
             |----------|------|-------|
             | 🪟 Windows | `SealDesktop-*-Setup.exe` | Installer (recommended) |
             | 🪟 Windows | `SealDesktop-*-windows-x64.zip` | Portable ZIP |
-            | 🍎 macOS | `SealDesktop-*-macos.dmg` | Disk image |
             | 🐧 Linux | `SealDesktop-*-linux-x86_64.AppImage` | AppImage (portable) |
             | 🐧 Linux | `SealDesktop-*-linux-x64.tar.gz` | Tarball |
             
@@ -384,7 +313,6 @@ jobs:
             
             ### ✅ Requirements
             - **Windows 10/11** (x64)
-            - **macOS 12+** (Apple Silicon or Intel)
             - **Linux** (x86_64, glibc 2.31+)
             
             > FFmpeg is included in the app — just download and run!

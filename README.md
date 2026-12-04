@@ -47,16 +47,12 @@ Download from **1000+ sites** including YouTube, SoundCloud, Twitch, Twitter/X, 
 | OS | Installer | Portable |
 |----|-----------|---------| 
 | Windows 10/11 | ✅ `.exe` installer | ✅ ZIP |
-| macOS 12+ | ✅ `.dmg` disk image | ✅ `.app` |
 | Linux (x86_64) | ✅ AppImage | ✅ tar.gz |
 
 ## ⬇️ Installation
 
 ### Windows
 Download `SealDesktop-*-Setup.exe` from [Releases](https://github.com/Youcef-fareh/seal-desk/releases/latest) and run it.
-
-### macOS
-Download `SealDesktop-*-macos.dmg`, open it, and drag **Seal Desktop** to Applications.
 
 ### Linux
 ```bash

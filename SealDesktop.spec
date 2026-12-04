@@ -1,11 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
 PyInstaller spec for Seal Desktop.
-Produces a single-directory bundle for Windows/macOS/Linux.
+Produces a single-directory bundle for Windows and Linux.
 """
 
 import shutil
-import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_submodules
@@ -88,18 +87,3 @@ coll = COLLECT(
     upx_exclude=[],
     name="SealDesktop",
 )
-
-# macOS .app bundle
-if sys.platform == "darwin":
-    app = BUNDLE(
-        coll,
-        name="SealDesktop.app",
-        icon="assets/icon.icns" if Path("assets/icon.icns").exists() else None,
-        bundle_identifier="com.sealdesktop.app",
-        info_plist={
-            "CFBundleDisplayName": "Seal Desktop",
-            "CFBundleVersion": "1.5.6",
-            "CFBundleShortVersionString": "1.5.6",
-            "NSHighResolutionCapable": True,
-        },
-    )
