@@ -68,17 +68,26 @@ def get_logger() -> logging.Logger:
 class YtDlpLogger:
     """Adapter that routes yt-dlp's own logging into Seal's logger."""
 
+    def __init__(self, output_lines: list[str] | None = None) -> None:
+        self.output_lines = output_lines
+
+    def _record(self, level: int, msg: str) -> None:
+        text = str(msg)
+        if self.output_lines is not None:
+            self.output_lines.append(text)
+        get_logger().log(level, "[yt-dlp] %s", text)
+
     def debug(self, msg: str) -> None:  # noqa: D401
-        get_logger().debug("[yt-dlp] %s", msg)
+        self._record(logging.DEBUG, msg)
 
     def info(self, msg: str) -> None:
-        get_logger().info("[yt-dlp] %s", msg)
+        self._record(logging.INFO, msg)
 
     def warning(self, msg: str) -> None:
-        get_logger().warning("[yt-dlp] %s", msg)
+        self._record(logging.WARNING, msg)
 
     def error(self, msg: str) -> None:
-        get_logger().error("[yt-dlp] %s", msg)
+        self._record(logging.ERROR, msg)
 
 
 def sanitize_log_text(text: str) -> str:

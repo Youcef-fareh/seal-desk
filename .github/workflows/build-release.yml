@@ -372,6 +372,8 @@ jobs:
             - Playlist download with subdirectory support
             - Metadata & thumbnail embedding
             - Subtitle embedding
+            - Audio-language selection, including available dubbed tracks
+            - Translated-subtitle retry with classified warnings
             - Download history with search
             - Timestamped history and retry for failed downloads
             - Live light/dark theme switching

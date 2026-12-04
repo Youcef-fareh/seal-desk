@@ -12,13 +12,14 @@ import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 
 import requests
 
 REPO = "Youcef-fareh/seal-desk"
 YTDLP_REPO = "yt-dlp/yt-dlp"
-CURRENT_VERSION = "1.5.5"
+CURRENT_VERSION = "1.5.6"
 
 
 @dataclass
@@ -224,3 +225,13 @@ def get_ytdlp_version() -> str:
         return yt_dlp.version.__version__
     except Exception:
         return "unknown"
+
+
+def ytdlp_version_age_days(version: str, today: date | None = None) -> int | None:
+    """Return age in days for yt-dlp's date-based version, or None if unknown."""
+    try:
+        release_date = datetime.strptime(version[:10], "%Y.%m.%d").date()
+    except (TypeError, ValueError):
+        return None
+    current_date = today or date.today()
+    return max(0, (current_date - release_date).days)

@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
+from ...core.downloader import downloader
 from ...core.ffmpeg_utils import download_ffmpeg_async, is_ffmpeg_available
 from ...core.i18n import (
     add_language_listener,
@@ -411,8 +412,8 @@ class SettingsPage(tk.Frame):
             sec_net,
             t("label_max_concurrent"),
             "max_concurrent_downloads",
-            ["1", "2", "3", "4", "5"],
-            on_change_extra=lambda val: settings.set("max_concurrent_downloads", int(val)),
+            ["1", "2", "3", "4"],
+            on_change_extra=self._update_download_concurrency,
         )
         self._trans_labels.append((lbl_maxc, "label_max_concurrent"))
 
@@ -833,10 +834,16 @@ class SettingsPage(tk.Frame):
         if f:
             try:
                 with open(f, "w", encoding="utf-8") as fp:
-                    json.dump(settings._data, fp, indent=2, ensure_ascii=False)
+                    json.dump(settings.export_data(), fp, indent=2, ensure_ascii=False)
                 messagebox.showinfo(t("settings_title"), t("settings_exported"))
             except Exception as exc:  # noqa: BLE001
                 messagebox.showerror("Export error", str(exc))
+
+    @staticmethod
+    def _update_download_concurrency(value: str) -> None:
+        count = max(1, min(4, int(value)))
+        settings.set("max_concurrent_downloads", count)
+        downloader.set_max_concurrent(count)
 
     def _import_settings(self) -> None:
         f = filedialog.askopenfilename(filetypes=[("JSON file", "*.json"), ("All files", "*.*")])
@@ -845,7 +852,7 @@ class SettingsPage(tk.Frame):
                 with open(f, encoding="utf-8") as fp:
                     loaded = json.load(fp)
                 if isinstance(loaded, dict):
-                    settings.update(loaded)
+                    settings.import_data(loaded)
                     messagebox.showinfo(t("settings_title"), t("settings_imported"))
             except Exception as exc:  # noqa: BLE001
                 messagebox.showerror("Import error", t("settings_import_error", error=str(exc)))

@@ -15,6 +15,13 @@ import platformdirs
 
 APP_NAME = "SealDesktop"
 APP_AUTHOR = "SealDesktop"
+_BACKUP_EXCLUDED_KEYS = {
+    "cookies_file",
+    "bridge_token",
+    "output_dir",
+    "history",
+    "pending_downloads",
+}
 
 
 def _config_path() -> Path:
@@ -47,6 +54,7 @@ DEFAULTS: dict[str, Any] = {
     # "manual" | "auto" | "both"
     "subtitle_source": "manual",
     "subtitle_languages": "en",
+    "audio_language": "",
     "extract_chapters": False,
     "sponsorblock_remove": False,
     # Network
@@ -138,6 +146,27 @@ class Settings:
                     changed = True
         if changed:
             self._schedule_save()
+
+    @staticmethod
+    def _without_sensitive_values(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: Settings._without_sensitive_values(item)
+                for key, item in value.items()
+                if key not in _BACKUP_EXCLUDED_KEYS
+            }
+        if isinstance(value, list):
+            return [Settings._without_sensitive_values(item) for item in value]
+        return value
+
+    def export_data(self) -> dict[str, Any]:
+        """Return a settings backup without cookie paths or bridge tokens."""
+        with self._lock:
+            return self._without_sensitive_values(dict(self._data))
+
+    def import_data(self, mapping: dict[str, Any]) -> None:
+        """Import a backup without restoring sensitive paths or tokens."""
+        self.update(self._without_sensitive_values(mapping))
 
     # Convenience helpers
     def add_history(self, entry: dict[str, Any]) -> None:

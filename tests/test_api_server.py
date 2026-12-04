@@ -116,6 +116,53 @@ def test_api_options_cors(api_server):
         assert "POST" in resp.headers.get("Access-Control-Allow-Methods", "")
 
 
+def test_api_explicit_empty_audio_language_overrides_saved_preference(
+    api_server, monkeypatch
+):
+    import json
+    import urllib.request
+
+    import src.core.api_server as api_module
+
+    _, port, _ = api_server
+    url = f"http://127.0.0.1:{port}/api/download"
+
+    original_get = api_module.settings.get
+
+    def get_setting(key, default=None):
+        if key == "audio_language":
+            return "es"
+        return original_get(key, default)
+
+    captured_languages = []
+    preferences_type = api_module.DownloadPreferences
+
+    def capture_preferences(*args, **kwargs):
+        captured_languages.append(kwargs.get("audio_language"))
+        return preferences_type(*args, **kwargs)
+
+    monkeypatch.setattr(api_module.settings, "get", get_setting)
+    monkeypatch.setattr(api_module, "DownloadPreferences", capture_preferences)
+
+    payload = json.dumps(
+        {
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "audio_language": "",
+            "auto_start": False,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5):
+        pass
+
+    assert captured_languages == [""]
+
+
 def test_api_download_subtitles_post(api_server):
     _, port, added_tasks = api_server
     url = f"http://127.0.0.1:{port}/api/download"
@@ -126,6 +173,7 @@ def test_api_download_subtitles_post(api_server):
             "download_mode": "subtitles",
             "subtitle_source": "both",
             "subtitle_languages": "en,ar",
+            "audio_language": "es",
             "auto_start": False,
         }
     ).encode("utf-8")
@@ -149,3 +197,4 @@ def test_api_download_subtitles_post(api_server):
         assert task.prefs.subtitles_only is True
         assert task.prefs.subtitle_source == "both"
         assert task.prefs.subtitle_languages == "en,ar"
+        assert task.prefs.audio_language == "es"

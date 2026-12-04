@@ -6,9 +6,15 @@ audio/video stream merging, pause/resume, and multi-download handling.
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import tempfile
 import threading
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum, auto
 from pathlib import Path
@@ -21,6 +27,11 @@ from .logger import YtDlpLogger, get_logger
 from .settings import settings
 
 _log = get_logger()
+TRANSLATED_SUBTITLE_LIMIT = 5
+TRANSLATED_SUBTITLE_BACKOFF_SECONDS = (60, 300)
+TRANSLATED_SUBTITLE_MIN_GAP_SECONDS = 10
+_translated_subtitle_lock = threading.Lock()
+_last_translated_subtitle_start = 0.0
 
 # ──────────────────────────────────────────────
 # State enums
@@ -38,6 +49,265 @@ class DownloadState(Enum):
     COMPLETED = auto()
     CANCELLED = auto()
     ERROR = auto()
+
+
+class YtDlpFailureKind(Enum):
+    RATE_LIMITED = "RATE_LIMITED"
+    BOT_CHECK = "BOT_CHECK"
+    SIGN_IN_REQUIRED = "SIGN_IN_REQUIRED"
+    FORMAT_UNAVAILABLE = "FORMAT_UNAVAILABLE"
+    JS_CHALLENGE = "JS_CHALLENGE"
+    COOKIE_FILE_IO = "COOKIE_FILE_IO"
+    NETWORK = "NETWORK"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class YtDlpFailure:
+    kind: YtDlpFailureKind
+    headline: str
+    hint: str
+
+
+@dataclass
+class SubtitlePlan:
+    safe_manual: list[str] = field(default_factory=list)
+    safe_auto: list[str] = field(default_factory=list)
+    translated_auto: list[str] = field(default_factory=list)
+    cap_applied: bool = False
+
+    @property
+    def safe_languages(self) -> list[str]:
+        return list(dict.fromkeys(self.safe_manual + self.safe_auto))
+
+
+@dataclass(frozen=True)
+class AudioTrack:
+    language: str
+    label: str
+    is_original: bool
+    is_auto_dub: bool
+    format_ids: tuple[str, ...]
+
+
+def classify_ytdlp_failure(output_lines: list[str] | str) -> YtDlpFailure:
+    """Classify yt-dlp diagnostics while ignoring cookie-save cleanup noise."""
+    lines = output_lines.splitlines() if isinstance(output_lines, str) else output_lines
+    output = [str(line).strip() for line in lines if str(line).strip()]
+    errors = [line for line in output if "ERROR:" in line.upper()]
+    meaningful_errors = [
+        line
+        for line in errors
+        if not ("bad file descriptor" in line.casefold() and "save_cookies" in "\n".join(output).casefold())
+    ]
+    cookie_failure = "bad file descriptor" in "\n".join(output).casefold() and (
+        "save_cookies" in "\n".join(output).casefold()
+    )
+    headline = meaningful_errors[0] if meaningful_errors else (
+        errors[0] if errors else (output[0] if output else "yt-dlp did not provide an error message.")
+    )
+    searchable = headline.casefold()
+    full_output = "\n".join(output).casefold()
+    if "http error 429" in searchable or "too many requests" in searchable:
+        kind = YtDlpFailureKind.RATE_LIMITED
+        hint = "Retry subtitles later; repeated requests may remain rate-limited."
+    elif "sign in to confirm you" in searchable and "not a bot" in searchable:
+        kind = YtDlpFailureKind.BOT_CHECK
+        hint = "Update the app/yt-dlp, or use your own cookies.txt if appropriate."
+    elif (
+        "sign in" in searchable
+        or re.search(r"\bage\b", searchable)
+        or "private video" in searchable
+        or "members-only" in searchable
+    ):
+        kind = YtDlpFailureKind.SIGN_IN_REQUIRED
+        hint = "This media may require access; only use your own cookies.txt."
+    elif "requested format is not available" in searchable:
+        kind = YtDlpFailureKind.FORMAT_UNAVAILABLE
+        hint = "Choose another quality or format."
+    elif (
+        "n challenge" in full_output
+        or "javascript runtime" in full_output
+        or "challenge solver" in full_output
+    ):
+        kind = YtDlpFailureKind.JS_CHALLENGE
+        hint = "Some formats may be missing; update the app/yt-dlp and check JavaScript runtime support."
+    elif (
+        cookie_failure and not meaningful_errors
+    ) or (
+        "cookies file" in searchable
+        and ("does not exist" in searchable or "private copy" in searchable)
+    ):
+        kind = YtDlpFailureKind.COOKIE_FILE_IO
+        headline = next((line for line in output if "bad file descriptor" in line.casefold()), headline)
+        hint = "The cookie file could not be saved safely; retry after updating the app."
+    elif any(
+        term in searchable
+        for term in (
+            "timed out",
+            "connection",
+            "network",
+            "http error",
+            "unable to download webpage",
+            "unable to connect",
+        )
+    ):
+        kind = YtDlpFailureKind.NETWORK
+        hint = "Check your connection or proxy settings, then retry."
+    else:
+        kind = YtDlpFailureKind.UNKNOWN
+        hint = "Check the diagnostics log for details, then retry."
+    return YtDlpFailure(kind, headline, hint)
+
+
+def _language_code(key: str) -> str:
+    return key.casefold().removesuffix("-orig")
+
+
+def _requested_language(key: str, requested: list[str]) -> bool:
+    if "all" in requested:
+        return True
+    code = _language_code(key)
+    return any(
+        code == language
+        or code.startswith(f"{language}-")
+        or language.startswith(f"{code}-")
+        for language in requested
+        if language
+    )
+
+
+def plan_subtitles(
+    info: dict,
+    subtitle_languages: str,
+    subtitle_source: str = "both",
+    translated_limit: int = TRANSLATED_SUBTITLE_LIMIT,
+) -> SubtitlePlan:
+    """Split requested manual/original captions from translated auto-captions."""
+    requested = [part.strip().casefold() for part in subtitle_languages.split(",") if part.strip()]
+    if not requested:
+        return SubtitlePlan()
+
+    entries = info.get("entries") or []
+    candidates = entries if info.get("_type") == "playlist" and entries else [info]
+    manual_keys: set[str] = set()
+    auto_keys: set[str] = set()
+    original_languages: set[str] = set()
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        if subtitle_source in ("manual", "both"):
+            manual_keys.update(candidate.get("subtitles") or {})
+        if subtitle_source in ("auto", "both"):
+            auto_keys.update(candidate.get("automatic_captions") or {})
+        original = candidate.get("language")
+        if isinstance(original, str) and original.strip():
+            original_languages.add(_language_code(original.strip()))
+
+    manual = sorted(key for key in manual_keys if _requested_language(key, requested))
+    safe_manual = manual if subtitle_source in ("manual", "both") else []
+    safe_auto: list[str] = []
+    translated: list[str] = []
+    manual_codes = {_language_code(key) for key in safe_manual}
+
+    for key in sorted(auto_keys):
+        if not _requested_language(key, requested):
+            continue
+        code = _language_code(key)
+        if any(
+            code == manual_code
+            or code.startswith(f"{manual_code}-")
+            or manual_code.startswith(f"{code}-")
+            for manual_code in manual_codes
+        ):
+            continue
+        if key.casefold().endswith("-orig") or any(
+            code == original
+            or code.startswith(f"{original}-")
+            or original.startswith(f"{code}-")
+            for original in original_languages
+        ):
+            safe_auto.append(key)
+        else:
+            translated.append(key)
+
+    limit = max(0, translated_limit)
+    cap_applied = len(translated) > limit
+    return SubtitlePlan(
+        safe_manual=safe_manual,
+        safe_auto=safe_auto,
+        translated_auto=translated[:limit],
+        cap_applied=cap_applied,
+    )
+
+
+_AUDIO_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+
+
+def format_selector(audio_lang: str | None, prefer_mp4: bool = True) -> str:
+    if audio_lang is None:
+        return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b" if prefer_mp4 else "bv*+ba/b"
+    if not _AUDIO_LANGUAGE_RE.fullmatch(audio_lang):
+        raise ValueError("Invalid audio language code.")
+    if prefer_mp4:
+        return (
+            f"bv*[ext=mp4]+ba[language^={audio_lang}][ext=m4a]/"
+            f"bv*+ba[language^={audio_lang}]/"
+            "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+        )
+    return f"bv*+ba[language^={audio_lang}]/bv*+ba/b"
+
+
+def audio_format_selector(audio_lang: str | None) -> str:
+    if audio_lang is None:
+        return "bestaudio/best"
+    if not _AUDIO_LANGUAGE_RE.fullmatch(audio_lang):
+        raise ValueError("Invalid audio language code.")
+    return f"bestaudio[language^={audio_lang}]/bestaudio/best"
+
+
+def audio_tracks(formats: list[dict]) -> list[AudioTrack]:
+    grouped: dict[tuple[str, bool, bool], dict[str, object]] = {}
+    for fmt in formats:
+        if fmt.get("vcodec") != "none" or fmt.get("acodec") in (None, "none"):
+            continue
+        language = fmt.get("language")
+        if not isinstance(language, str) or not language.strip():
+            continue
+        language = language.strip()
+        note = str(fmt.get("format_note") or "").strip()
+        normalized_note = note.casefold().replace("_", "-")
+        is_auto_dub = (
+            "auto-dub" in normalized_note
+            or "dubbed-auto" in normalized_note
+            or ("auto" in normalized_note and "dub" in normalized_note)
+        )
+        is_original = "original" in normalized_note
+        key = (language.casefold(), is_original, is_auto_dub)
+        group = grouped.setdefault(
+            key,
+            {
+                "language": language,
+                "label": note or language,
+                "format_ids": [],
+            },
+        )
+        format_id = str(fmt.get("format_id") or "")
+        ids = group["format_ids"]
+        if format_id and format_id not in ids:
+            ids.append(format_id)
+
+    tracks = [
+        AudioTrack(
+            language=str(value["language"]),
+            label=str(value["label"]),
+            is_original=key[1],
+            is_auto_dub=key[2],
+            format_ids=tuple(value["format_ids"]),
+        )
+        for key, value in grouped.items()
+    ]
+    return sorted(tracks, key=lambda track: (not track.is_original, track.language.casefold()))
 
 
 # ──────────────────────────────────────────────
@@ -61,6 +331,7 @@ class DownloadPreferences:
     # "manual" = uploaded subs only, "auto" = auto-generated only, "both" = both sources
     subtitle_source: str = "manual"
     subtitle_languages: str = "en"
+    audio_language: str = ""
     extract_chapters: bool = False
     sponsorblock_remove: bool = False  # Remove sponsor/intro/outro segments
     output_dir: str = str(Path.home() / "Downloads" / "Seal")
@@ -108,6 +379,13 @@ class DownloadTask:
     is_subtitles: bool = False
     is_playlist: bool = False
     subtitle_warning: bool = False
+    subtitle_state: str = "NOT_REQUESTED"
+    subtitle_reason: str = ""
+    subtitle_attempts: int = 0
+    warnings: list[str] = field(default_factory=list)
+    failure_kind: str = ""
+    error_hint: str = ""
+    subtitle_retry_only: bool = False
     prefs: DownloadPreferences = field(default_factory=DownloadPreferences)
     uploader: str = ""
     duration_str: str = ""
@@ -146,40 +424,6 @@ def _fmt_eta(seconds: int | None) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def _is_subtitle_error(error: Exception) -> bool:
-    message = str(error).casefold()
-    return "subtitle" in message or "subtitles" in message
-
-
-def _has_requested_subtitles(info: dict, prefs: DownloadPreferences) -> bool:
-    languages = [language.strip().casefold() for language in prefs.subtitle_languages.split(",")]
-    source = prefs.subtitle_source or "both"
-    entries = info.get("entries") or []
-    candidates = entries if info.get("_type") == "playlist" and entries else [info]
-
-    for candidate in candidates:
-        available: dict = {}
-        if source in ("manual", "both"):
-            available.update(candidate.get("subtitles") or {})
-        if source in ("auto", "both"):
-            available.update(candidate.get("automatic_captions") or {})
-
-        if "all" in languages and available:
-            return True
-
-        if any(
-            track.casefold() == language
-            or track.casefold().startswith(f"{language}-")
-            or language.startswith(f"{track.casefold()}-")
-            for language in languages
-            for track in available
-            if language
-        ):
-            return True
-
-    return False
-
-
 # ──────────────────────────────────────────────
 # Main Downloader
 # ──────────────────────────────────────────────
@@ -201,7 +445,7 @@ class Downloader:
         self._queue_running: bool = False
         self._active_task_id: str | None = None
         # Semaphore controlling how many tasks may download simultaneously
-        self._max_concurrent = max(1, max_concurrent_downloads)
+        self._max_concurrent = max(1, min(4, max_concurrent_downloads))
         self._dl_semaphore = threading.Semaphore(self._max_concurrent)
         self._persist_queue_enabled = persist_queue
         # Track all currently active (running) task IDs
@@ -230,7 +474,7 @@ class Downloader:
             }
         )
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with self.open_youtube_dl(prefs, ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
                 if info is None:
                     return None
@@ -251,6 +495,62 @@ class Downloader:
                 )
         except Exception:  # noqa: BLE001
             return None
+
+    @contextmanager
+    def open_youtube_dl(self, prefs: DownloadPreferences, options: dict) -> Iterator:
+        """Create a yt-dlp instance with a private per-process cookie copy."""
+        ydl_options = dict(options)
+        cookie_copy: Path | None = None
+        configured_path = prefs.cookies_file.strip()
+        if configured_path:
+            cookie_source = Path(configured_path).expanduser()
+            if not cookie_source.is_file():
+                raise yt_dlp.utils.DownloadError("The configured cookies file does not exist.")
+            fd, temp_path = tempfile.mkstemp(prefix="seal-cookies-", suffix=".txt")
+            os.close(fd)
+            cookie_copy = Path(temp_path)
+            try:
+                shutil.copyfile(cookie_source, cookie_copy)
+                try:
+                    os.chmod(cookie_copy, 0o600)
+                except OSError:
+                    _log.debug("Could not restrict permissions on temporary cookie copy")
+                ydl_options["cookiefile"] = str(cookie_copy)
+            except OSError as exc:
+                try:
+                    cookie_copy.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    _log.error("Could not remove incomplete temporary cookies copy: %s", cleanup_error)
+                raise yt_dlp.utils.DownloadError(
+                    f"Could not make a private copy of the configured cookies file: {exc}"
+                ) from exc
+
+        try:
+            ydl = yt_dlp.YoutubeDL(ydl_options)
+            ydl.__enter__()
+            try:
+                yield ydl
+            except BaseException as primary_error:
+                try:
+                    ydl.__exit__(
+                        type(primary_error),
+                        primary_error,
+                        primary_error.__traceback__,
+                    )
+                except OSError as cleanup_error:
+                    _log.warning(
+                        "yt-dlp cleanup failed after a download error: %s",
+                        cleanup_error,
+                    )
+                raise
+            else:
+                ydl.__exit__(None, None, None)
+        finally:
+            if cookie_copy is not None:
+                try:
+                    cookie_copy.unlink(missing_ok=True)
+                except OSError as exc:
+                    _log.error("Could not remove temporary cookies copy: %s", exc)
 
     def queue_download(self, url: str, prefs: DownloadPreferences) -> str:
         """
@@ -309,12 +609,17 @@ class Downloader:
 
     def set_max_concurrent(self, n: int) -> None:
         """Adjust the maximum number of simultaneous downloads at runtime."""
-        n = max(1, n)
-        if n == self._max_concurrent:
-            return
-        self._max_concurrent = n
-        # Replace semaphore — existing running tasks are unaffected
-        self._dl_semaphore = threading.Semaphore(n)
+        n = max(1, min(4, n))
+        should_advance = False
+        with self._lock:
+            if n == self._max_concurrent:
+                return
+            should_advance = n > self._max_concurrent and self._queue_running
+            self._max_concurrent = n
+            self._dl_semaphore = threading.Semaphore(n)
+        if should_advance:
+            for _ in range(n):
+                self._process_next_in_queue()
 
     def start_download(self, url: str, prefs: DownloadPreferences) -> str:
         """Queue and immediately trigger sequential download processing."""
@@ -337,6 +642,13 @@ class Downloader:
             task.error = ""
             task.output_path = ""
             task.subtitle_warning = False
+            task.subtitle_state = "NOT_REQUESTED"
+            task.subtitle_reason = ""
+            task.subtitle_attempts = 0
+            task.warnings.clear()
+            task.subtitle_retry_only = False
+            task.failure_kind = ""
+            task.error_hint = ""
             self._cancel_flags.pop(task_id, None)
             self._pause_flags.pop(task_id, None)
             if task_id not in self._queue:
@@ -346,6 +658,66 @@ class Downloader:
         self._persist_queue()
         self.start_queue()
         return True
+
+    def retry_subtitles(self, task_id: str) -> bool:
+        """Retry only subtitle extraction for a completed media task."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if (
+                not task
+                or task.state != DownloadState.COMPLETED
+                or not task.url
+                or task.subtitle_state not in ("PENDING_RETRY", "FAILED")
+            ):
+                return False
+            task.subtitle_retry_only = True
+            task.state = DownloadState.QUEUED
+            task.progress = 0.0
+            task.error = ""
+            task.error_hint = ""
+            task.failure_kind = ""
+            task.subtitle_state = "NOT_REQUESTED"
+            task.subtitle_reason = ""
+            task.warnings = [
+                warning for warning in task.warnings if "subtitle" not in warning.casefold()
+            ]
+            task.subtitle_warning = bool(task.warnings)
+            self._cancel_flags.pop(task_id, None)
+            self._pause_flags.pop(task_id, None)
+            if task_id not in self._queue:
+                self._queue.append(task_id)
+            self._update_task(task)
+
+        self._persist_queue()
+        self.start_queue()
+        return True
+
+    def queue_subtitle_retry(
+        self,
+        url: str,
+        prefs: DownloadPreferences,
+        title: str = "",
+        output_path: str = "",
+    ) -> str:
+        """Create a subtitle-only retry task from a history entry."""
+        task = DownloadTask(
+            url=url,
+            title=title or url,
+            output_path=output_path,
+            state=DownloadState.QUEUED,
+            is_audio=prefs.extract_audio,
+            is_subtitles=prefs.subtitles_only,
+            prefs=prefs,
+            subtitle_state="PENDING_RETRY",
+            subtitle_retry_only=True,
+        )
+        with self._lock:
+            self._tasks[task.task_id] = task
+            self._queue.append(task.task_id)
+        self._persist_queue()
+        self._update_task(task)
+        self.start_queue()
+        return task.task_id
 
     def start_queue(self) -> None:
         """Start sequential download processing for all queued tasks."""
@@ -558,6 +930,16 @@ class Downloader:
             if not isinstance(task_id, str) or not task_id or task_id in self._tasks:
                 task_id = str(uuid.uuid4())
             was_paused = record.get("state") == DownloadState.PAUSED.name
+            try:
+                subtitle_attempts = max(0, int(record.get("subtitle_attempts") or 0))
+            except (TypeError, ValueError):
+                subtitle_attempts = 0
+            raw_warnings = record.get("warnings")
+            warnings = (
+                [warning for warning in raw_warnings if isinstance(warning, str)]
+                if isinstance(raw_warnings, list)
+                else []
+            )
             task = DownloadTask(
                 task_id=task_id,
                 url=url,
@@ -567,6 +949,11 @@ class Downloader:
                 is_subtitles=prefs.subtitles_only,
                 is_playlist=bool(record.get("is_playlist", False)),
                 prefs=prefs,
+                subtitle_state=str(record.get("subtitle_state") or "NOT_REQUESTED"),
+                subtitle_reason=str(record.get("subtitle_reason") or ""),
+                subtitle_attempts=subtitle_attempts,
+                warnings=warnings,
+                subtitle_retry_only=bool(record.get("subtitle_retry_only", False)),
             )
             self._tasks[task_id] = task
             self._queue.append(task_id)
@@ -590,6 +977,11 @@ class Downloader:
                     "title": task.title,
                     "state": task.state.name,
                     "is_playlist": task.is_playlist,
+                    "subtitle_state": task.subtitle_state,
+                    "subtitle_reason": task.subtitle_reason,
+                    "subtitle_attempts": task.subtitle_attempts,
+                    "warnings": task.warnings,
+                    "subtitle_retry_only": task.subtitle_retry_only,
                     "prefs": asdict(task.prefs),
                 }
                 for task_id in self._queue
@@ -696,7 +1088,7 @@ class Downloader:
                 ydl_opts["format_sort"] = ["vcodec:av01"]
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with self.open_youtube_dl(prefs, ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
                 if not info:
                     return
@@ -765,8 +1157,8 @@ class Downloader:
             self._update_task(task)
             self._persist_queue()
 
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("Could not prefetch metadata for %s: %s", url, exc)
 
     def _worker(
         self,
@@ -776,138 +1168,180 @@ class Downloader:
         pause_ev: threading.Event,
     ) -> None:
         task.state = DownloadState.FETCHING_INFO
+        retry_only = task.subtitle_retry_only
+        media_complete = retry_only and not prefs.subtitles_only
         self._update_task(task)
         _log.info("Starting download: %s", task.url)
-
-        ydl_opts = self._build_opts(task, prefs, cancel_ev, pause_ev)
-
+        output_lines: list[str] = []
         try:
+            info_opts = self._base_opts(prefs, quiet=True, output_lines=output_lines)
+            info_opts.update({"skip_download": True, "noplaylist": False})
             reload_attempts = 0
-            subtitle_fallback_used = False
             while True:
                 try:
-                    download_error: yt_dlp.utils.YoutubeDLError | None = None
-                    try:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            try:
-                                info = ydl.extract_info(task.url, download=False)
-                                if info:
-                                    if (
-                                        prefs.embed_subtitles
-                                        and not prefs.extract_audio
-                                        and not prefs.subtitles_only
-                                        and not subtitle_fallback_used
-                                        and not _has_requested_subtitles(info, prefs)
-                                    ):
-                                        raise yt_dlp.utils.DownloadError(
-                                            "No subtitles are available for the requested languages"
-                                        )
-
-                                    task.title = info.get("title") or task.url
-                                    task.thumbnail_url = info.get("thumbnail") or ""
-                                    is_pl = info.get("_type") == "playlist"
-                                    task.is_playlist = is_pl
-                                    if is_pl:
-                                        task.playlist_count = len(info.get("entries") or [])
-                                        task.state = DownloadState.DOWNLOADING_PLAYLIST
-                                    else:
-                                        task.state = DownloadState.DOWNLOADING
-                                    self._update_task(task)
-
-                                    if cancel_ev.is_set():
-                                        task.state = (
-                                            DownloadState.PAUSED
-                                            if pause_ev.is_set()
-                                            else DownloadState.CANCELLED
-                                        )
-                                        self._update_task(task)
-                                        return
-
-                                    ydl.download([task.url])
-                                    self._validate_download_result(info, task, prefs)
-                            except yt_dlp.utils.YoutubeDLError as exc:
-                                download_error = exc
-                    except OSError as exc:
-                        if download_error is None:
-                            raise
-                        _log.warning(
-                            "Failed to save yt-dlp cookies after download error for %s: %s",
-                            task.url,
-                            exc,
-                        )
-
-                    if download_error is not None:
-                        raise download_error
+                    with self.open_youtube_dl(prefs, info_opts) as ydl:
+                        info = ydl.extract_info(task.url, download=False)
                     break
                 except yt_dlp.utils.YoutubeDLError as exc:
-                    reload_requested = "the page needs to be reloaded" in str(exc).casefold()
                     if (
-                        reload_attempts >= 1
-                        or not prefs.subtitles_only
-                        or not reload_requested
-                        or cancel_ev.is_set()
-                        or pause_ev.is_set()
+                        prefs.subtitles_only
+                        and reload_attempts == 0
+                        and "the page needs to be reloaded" in str(exc).casefold()
                     ):
-                        if (
-                            subtitle_fallback_used
-                            or prefs.subtitles_only
-                            or not prefs.embed_subtitles
-                            or not _is_subtitle_error(exc)
-                            or cancel_ev.is_set()
-                            or pause_ev.is_set()
-                        ):
-                            raise
+                        reload_attempts += 1
+                        continue
+                    raise
+            if not info:
+                raise yt_dlp.utils.DownloadError("yt-dlp returned no media information.")
 
+            first = (info.get("entries") or [info])[0] or info
+            task.title = info.get("title") or first.get("title") or task.url
+            task.thumbnail_url = first.get("thumbnail") or info.get("thumbnail") or ""
+            task.is_playlist = info.get("_type") == "playlist"
+            task.playlist_count = len(info.get("entries") or []) if task.is_playlist else 0
+            task.uploader = first.get("uploader") or first.get("channel") or ""
+            self._update_task(task)
+
+            if cancel_ev.is_set():
+                task.state = DownloadState.PAUSED if pause_ev.is_set() else DownloadState.CANCELLED
+                self._update_task(task)
+                return
+
+            requested_subtitles = prefs.embed_subtitles or prefs.subtitles_only
+            plan = (
+                plan_subtitles(info, prefs.subtitle_languages, prefs.subtitle_source)
+                if requested_subtitles
+                else SubtitlePlan()
+            )
+            if plan.cap_applied:
+                task.warnings.append(
+                    f"Only the first {TRANSLATED_SUBTITLE_LIMIT} translated subtitle languages were requested."
+                )
+
+            if task.subtitle_retry_only:
+                retry_plan = plan
+                if not retry_plan.safe_languages and not retry_plan.translated_auto:
+                    task.subtitle_state = "FAILED"
+                    task.subtitle_reason = "No requested subtitle tracks are available."
+                    task.warnings.append(task.subtitle_reason)
+                else:
+                    self._run_translated_subtitle_pass(
+                        task,
+                        prefs,
+                        info,
+                        retry_plan,
+                        cancel_ev,
+                        pause_ev,
+                        output_lines,
+                        retry_only=True,
+                    )
+                task.subtitle_retry_only = False
+            else:
+                task.state = (
+                    DownloadState.DOWNLOADING_PLAYLIST
+                    if task.is_playlist
+                    else DownloadState.DOWNLOADING
+                )
+                self._update_task(task)
+
+                safe_opts = self._build_opts(
+                    task,
+                    prefs,
+                    cancel_ev,
+                    pause_ev,
+                    output_lines=output_lines,
+                    subtitle_plan=plan,
+                    subtitle_pass="safe",
+                )
+                safe_line_start = len(output_lines)
+                downloaded_info: dict | None = None
+                try:
+                    downloaded_info = self._process_download_result(
+                        task, prefs, info, safe_opts
+                    )
+                    safe_error = self._subtitle_error_from_lines(output_lines[safe_line_start:])
+                    if safe_error:
+                        raise yt_dlp.utils.DownloadError(safe_error)
+                    self._validate_download_result(downloaded_info or info, task, prefs)
+                    if plan.safe_languages and task.subtitle_state == "NOT_REQUESTED":
+                        task.subtitle_state = "OK"
+                    media_complete = not prefs.subtitles_only
+                except Exception as exc:  # noqa: BLE001
+                    failure = classify_ytdlp_failure(output_lines + [str(exc)])
+                    if (
+                        requested_subtitles
+                        and plan.safe_languages
+                        and self._is_subtitle_failure(failure, exc)
+                        and not prefs.subtitles_only
+                        and not cancel_ev.is_set()
+                        and not pause_ev.is_set()
+                    ):
+                        task.subtitle_state = "FAILED"
+                        task.subtitle_reason = failure.headline
+                        task.warnings.append(f"Original/manual subtitles failed: {failure.headline}")
                         _log.warning(
-                            "Optional subtitles failed for %s; retrying media without subtitles",
+                            "Safe subtitles failed for %s; retrying media without subtitles",
                             task.url,
                         )
-                        fallback_prefs = replace(prefs, embed_subtitles=False)
-                        ydl_opts = self._build_opts(task, fallback_prefs, cancel_ev, pause_ev)
-                        task.state = DownloadState.FETCHING_INFO
-                        self._update_task(task)
-                        subtitle_fallback_used = True
-                        continue
+                        media_opts = self._build_opts(
+                            task,
+                            replace(prefs, embed_subtitles=False),
+                            cancel_ev,
+                            pause_ev,
+                            output_lines=output_lines,
+                            subtitle_plan=SubtitlePlan(),
+                            subtitle_pass="safe",
+                        )
+                        downloaded_info = self._process_download_result(
+                            task, prefs, info, media_opts
+                        )
+                        self._validate_download_result(downloaded_info or info, task, prefs)
+                        media_complete = True
+                    else:
+                        raise
 
-                    _log.warning(
-                        "YouTube requested a page reload for subtitle download %s; retrying once",
-                        task.url,
+                self._record_audio_fallback(
+                    task,
+                    prefs,
+                    downloaded_info if isinstance(downloaded_info, dict) else info,
+                    output_lines,
+                )
+                if any("n challenge solving failed" in line.casefold() for line in output_lines):
+                    warning = (
+                        "Some formats may be missing; update the app/yt-dlp and check JavaScript runtime support."
                     )
-                    task.state = DownloadState.FETCHING_INFO
-                    self._update_task(task)
-                    reload_attempts += 1
+                    if warning not in task.warnings:
+                        task.warnings.append(warning)
+                if plan.translated_auto:
+                    self._run_translated_subtitle_pass(
+                        task,
+                        prefs,
+                        info,
+                        plan,
+                        cancel_ev,
+                        pause_ev,
+                        output_lines,
+                    )
 
-            if pause_ev.is_set():
-                task.state = DownloadState.PAUSED
-            elif cancel_ev.is_set():
-                task.state = DownloadState.CANCELLED
+            if pause_ev.is_set() or cancel_ev.is_set():
+                if media_complete:
+                    task.subtitle_state = "PENDING_RETRY"
+                    task.subtitle_reason = "Subtitle request was interrupted."
+                    task.warnings.append(task.subtitle_reason)
+                    task.state = DownloadState.COMPLETED
+                else:
+                    task.state = DownloadState.PAUSED if pause_ev.is_set() else DownloadState.CANCELLED
             else:
                 task.state = DownloadState.COMPLETED
                 task.progress = 1.0
-                task.subtitle_warning = subtitle_fallback_used
                 if task.output_path.endswith(".part"):
                     cleaned = task.output_path[:-5]
                     if Path(cleaned).exists():
                         task.output_path = cleaned
                 if prefs.subtitles_only:
-                    if task.output_path and not Path(task.output_path).exists():
-                        for cand in (
-                            task.output_path.rsplit(".", 1)[0] + ".srt",
-                            task.output_path.rsplit(".", 1)[0] + ".vtt",
-                        ):
-                            if Path(cand).exists():
-                                task.output_path = cand
-                                break
-                    if not task.output_path or not Path(task.output_path).exists():
-                        out_dir = Path(prefs.output_dir)
-                        if out_dir.exists():
-                            for ext in (".srt", ".vtt", ".ass"):
-                                matches = list(out_dir.glob(f"*{ext}"))
-                                if matches:
-                                    matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-                                    task.output_path = str(matches[0])
-                                    break
+                    self._find_subtitle_output(task, prefs)
                 _log.info("Completed: %s -> %s", task.url, task.output_path)
+            task.subtitle_warning = bool(task.warnings)
             self._update_task(task)
 
         except yt_dlp.utils.DownloadError as exc:
@@ -917,8 +1351,11 @@ class Downloader:
                 task.state = DownloadState.CANCELLED
             else:
                 task.state = DownloadState.ERROR
-                task.error = str(exc)
-                _log.error("DownloadError for %s: %s", task.url, exc)
+                failure = classify_ytdlp_failure(output_lines + [str(exc)])
+                task.failure_kind = failure.kind.value
+                task.error = failure.headline
+                task.error_hint = failure.hint
+                _log.error("DownloadError for %s: %s", task.url, failure.headline)
             self._update_task(task)
         except Exception as exc:  # noqa: BLE001
             if pause_ev.is_set():
@@ -927,11 +1364,210 @@ class Downloader:
                 task.state = DownloadState.CANCELLED
             else:
                 task.state = DownloadState.ERROR
-                task.error = str(exc)
+                failure = classify_ytdlp_failure(output_lines + [str(exc)])
+                task.failure_kind = failure.kind.value
+                task.error = failure.headline
+                task.error_hint = failure.hint
                 _log.exception("Unexpected error for %s", task.url)
             self._update_task(task)
         finally:
             self._on_task_finished(task.task_id)
+
+    @staticmethod
+    def _subtitle_error_from_lines(output_lines: list[str]) -> str:
+        for line in output_lines:
+            if "ERROR:" in line.upper() and any(
+                marker in line.casefold() for marker in ("subtitle", "subtitles", "caption")
+            ):
+                return line.strip()
+        return ""
+
+    @staticmethod
+    def _is_subtitle_failure(failure: YtDlpFailure, exc: Exception) -> bool:
+        combined = f"{failure.headline} {exc}".casefold()
+        return "subtitle" in combined or "caption" in combined
+
+    def _process_download_result(
+        self,
+        task: DownloadTask,
+        prefs: DownloadPreferences,
+        info: dict,
+        options: dict,
+    ) -> dict | None:
+        with self.open_youtube_dl(prefs, options) as ydl:
+            process_result = getattr(ydl, "process_ie_result", None)
+            if callable(process_result):
+                result = process_result(info, download=True)
+                return result if isinstance(result, dict) else None
+            else:
+                ydl.download([task.url])
+        return None
+
+    @staticmethod
+    def _find_subtitle_output(task: DownloadTask, prefs: DownloadPreferences) -> None:
+        if task.output_path and Path(task.output_path).exists():
+            return
+        out_dir = Path(prefs.output_dir)
+        if not out_dir.exists():
+            return
+        candidates = [
+            path
+            for ext in (".srt", ".vtt", ".ass")
+            for path in out_dir.glob(f"*{ext}")
+        ]
+        if candidates:
+            candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+            task.output_path = str(candidates[0])
+
+    def _run_translated_subtitle_pass(
+        self,
+        task: DownloadTask,
+        prefs: DownloadPreferences,
+        info: dict,
+        plan: SubtitlePlan,
+        cancel_ev: threading.Event,
+        pause_ev: threading.Event,
+        output_lines: list[str],
+        retry_only: bool = False,
+    ) -> None:
+        global _last_translated_subtitle_start
+        if not retry_only and not plan.translated_auto:
+            return
+        total_attempts = len(TRANSLATED_SUBTITLE_BACKOFF_SECONDS) + 1
+        for attempt in range(total_attempts):
+            if cancel_ev.is_set() or pause_ev.is_set():
+                task.subtitle_state = "PENDING_RETRY"
+                task.subtitle_reason = "Subtitle request was interrupted."
+                task.warnings.append(task.subtitle_reason)
+                return
+
+            acquired = False
+            try:
+                while not acquired:
+                    acquired = _translated_subtitle_lock.acquire(timeout=0.1)
+                    if not acquired and (cancel_ev.is_set() or pause_ev.is_set()):
+                        break
+                if not acquired:
+                    task.subtitle_state = "PENDING_RETRY"
+                    task.subtitle_reason = "Subtitle request was interrupted."
+                    task.warnings.append(task.subtitle_reason)
+                    return
+
+                wait_for = max(
+                    0.0,
+                    TRANSLATED_SUBTITLE_MIN_GAP_SECONDS
+                    - (time.monotonic() - _last_translated_subtitle_start),
+                )
+                if cancel_ev.wait(wait_for) or pause_ev.is_set():
+                    task.subtitle_state = "PENDING_RETRY"
+                    task.subtitle_reason = "Subtitle request was interrupted."
+                    task.warnings.append(task.subtitle_reason)
+                    return
+                _last_translated_subtitle_start = time.monotonic()
+                task.subtitle_attempts += 1
+                subtitle_pass = "retry" if retry_only else "translated"
+                line_start = len(output_lines)
+                try:
+                    options = self._build_opts(
+                        task,
+                        prefs,
+                        cancel_ev,
+                        pause_ev,
+                        output_lines=output_lines,
+                        subtitle_plan=plan,
+                        subtitle_pass=subtitle_pass,
+                    )
+                    self._process_download_result(task, prefs, info, options)
+                    logged_error = self._subtitle_error_from_lines(output_lines[line_start:])
+                    if logged_error:
+                        raise yt_dlp.utils.DownloadError(logged_error)
+                    if task.subtitle_state != "FAILED":
+                        task.subtitle_state = "OK"
+                        task.subtitle_reason = ""
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    if cancel_ev.is_set() or pause_ev.is_set():
+                        task.subtitle_state = "PENDING_RETRY"
+                        task.subtitle_reason = "Subtitle request was interrupted."
+                        task.warnings.append(task.subtitle_reason)
+                        return
+                    failure = classify_ytdlp_failure(output_lines[line_start:] + [str(exc)])
+                    _log.warning(
+                        "Translated subtitle pass failed for %s: %s",
+                        task.url,
+                        failure.headline,
+                    )
+            finally:
+                if acquired:
+                    _translated_subtitle_lock.release()
+
+            task.subtitle_reason = failure.headline
+            if failure.kind == YtDlpFailureKind.RATE_LIMITED:
+                if attempt < len(TRANSLATED_SUBTITLE_BACKOFF_SECONDS):
+                    delay = TRANSLATED_SUBTITLE_BACKOFF_SECONDS[attempt]
+                    if cancel_ev.wait(delay) or pause_ev.is_set():
+                        task.subtitle_state = "PENDING_RETRY"
+                        task.warnings.append(
+                            f"Translated subtitles pending retry: {failure.headline}"
+                        )
+                        return
+                    continue
+                task.subtitle_state = "PENDING_RETRY"
+                task.warnings.append(
+                    f"Translated subtitles pending retry after {task.subtitle_attempts} attempts: "
+                    f"{failure.headline}"
+                )
+                return
+
+            task.subtitle_state = "FAILED"
+            task.warnings.append(f"Translated subtitles failed: {failure.headline}")
+            return
+
+        task.subtitle_state = "PENDING_RETRY"
+        task.warnings.append("Translated subtitles pending retry.")
+
+    @staticmethod
+    def _record_audio_fallback(
+        task: DownloadTask,
+        prefs: DownloadPreferences,
+        info: dict,
+        output_lines: list[str],
+    ) -> None:
+        requested = prefs.audio_language
+        if not requested:
+            return
+        formats = info.get("formats") or []
+        format_map = {str(fmt.get("format_id", "")): fmt for fmt in formats}
+        requested_formats = info.get("requested_downloads") or info.get("requested_formats") or []
+        actual_audio = next(
+            (
+                fmt
+                for fmt in requested_formats
+                if isinstance(fmt, dict)
+                and fmt.get("vcodec") == "none"
+                and fmt.get("acodec") not in (None, "none")
+            ),
+            None,
+        )
+        if actual_audio and not actual_audio.get("language"):
+            actual_audio = format_map.get(str(actual_audio.get("format_id", "")), actual_audio)
+        for line in output_lines:
+            match = re.search(r"Downloading\s+\d+\s+format\(s\):\s*(.+)", line, re.IGNORECASE)
+            if not match or actual_audio:
+                continue
+            for format_id in reversed(match.group(1).split("+")):
+                candidate = format_map.get(format_id.strip())
+                if candidate and candidate.get("vcodec") == "none":
+                    actual_audio = candidate
+                    break
+        if not actual_audio:
+            return
+        language = str(actual_audio.get("language") or "")
+        if not language.casefold().startswith(requested.casefold()):
+            task.warnings.append(
+                "Requested dub not available for this video; original audio was used."
+            )
+
 
     def _progress_hook(
         self, task: DownloadTask, cancel_ev: threading.Event, pause_ev: threading.Event
@@ -996,18 +1632,21 @@ class Downloader:
 
         return hook
 
-    def _base_opts(self, prefs: DownloadPreferences, quiet: bool = False) -> dict:
+    def _base_opts(
+        self,
+        prefs: DownloadPreferences,
+        quiet: bool = False,
+        output_lines: list[str] | None = None,
+    ) -> dict:
         opts: dict = {
             "quiet": quiet,
             "no_warnings": quiet,
             "ignoreerrors": False,
             "noplaylist": False,
-            "logger": YtDlpLogger(),
+            "logger": YtDlpLogger(output_lines),
         }
         if prefs.proxy:
             opts["proxy"] = prefs.proxy
-        if prefs.cookies_file and Path(prefs.cookies_file).exists():
-            opts["cookiefile"] = prefs.cookies_file
 
         ffmpeg_bin = get_ffmpeg_path()
         if ffmpeg_bin:
@@ -1024,7 +1663,12 @@ class Downloader:
         prefs: DownloadPreferences,
         cancel_ev: threading.Event,
         pause_ev: threading.Event,
+        output_lines: list[str] | None = None,
+        subtitle_plan: SubtitlePlan | None = None,
+        subtitle_pass: str = "all",
     ) -> dict:
+        if prefs.audio_language and not _AUDIO_LANGUAGE_RE.fullmatch(prefs.audio_language):
+            raise ValueError("Invalid audio language code.")
         out_dir = prefs.output_dir
         Path(out_dir).mkdir(parents=True, exist_ok=True)
 
@@ -1035,7 +1679,7 @@ class Downloader:
         else:
             outtmpl = str(Path(out_dir) / prefs.output_template)
 
-        opts = self._base_opts(prefs, quiet=True)
+        opts = self._base_opts(prefs, quiet=True, output_lines=output_lines)
         opts.update(
             {
                 "outtmpl": outtmpl,
@@ -1051,7 +1695,58 @@ class Downloader:
 
         has_ffmpeg = bool(opts.get("ffmpeg_location"))
 
-        if prefs.subtitles_only:
+        if subtitle_plan is not None:
+            if prefs.subtitles_only or subtitle_pass in ("translated", "retry"):
+                opts["skip_download"] = True
+            if subtitle_pass == "safe":
+                manual_langs = subtitle_plan.safe_manual
+                auto_langs = subtitle_plan.safe_auto
+            elif subtitle_pass == "translated":
+                manual_langs = []
+                auto_langs = subtitle_plan.translated_auto
+            else:
+                manual_langs = subtitle_plan.safe_manual
+                auto_langs = list(
+                    dict.fromkeys(subtitle_plan.safe_auto + subtitle_plan.translated_auto)
+                )
+
+            subtitle_langs = list(dict.fromkeys(manual_langs + auto_langs))
+            if subtitle_langs:
+                opts["subtitleslangs"] = subtitle_langs
+                opts["writesubtitles"] = bool(manual_langs)
+                opts["writeautomaticsub"] = bool(auto_langs)
+                opts["convertsubtitles"] = "srt"
+                if subtitle_pass == "safe":
+                    opts["sleep_interval_subtitles"] = 5
+                    opts["retries"] = 5
+                    opts["extractor_retries"] = 3
+                elif subtitle_pass == "translated":
+                    opts["sleep_interval_subtitles"] = 10
+                    opts["sleep_interval_requests"] = 1
+                    opts["retries"] = 3
+
+                if (
+                    prefs.embed_subtitles
+                    and not prefs.subtitles_only
+                    and subtitle_pass == "safe"
+                    and has_ffmpeg
+                ):
+                    opts.setdefault("postprocessors", [])
+                    opts["postprocessors"].append(
+                        {"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False}
+                    )
+                if has_ffmpeg and (
+                    prefs.subtitles_only or subtitle_pass in ("translated", "retry")
+                ):
+                    opts.setdefault("postprocessors", [])
+                    opts["postprocessors"].append(
+                        {
+                            "key": "FFmpegSubtitlesConvertor",
+                            "format": "srt",
+                            "when": "before_dl",
+                        }
+                    )
+        elif prefs.subtitles_only:
             opts["skip_download"] = True
             langs = [s.strip() for s in prefs.subtitle_languages.split(",") if s.strip()]
             if not langs:
@@ -1076,7 +1771,7 @@ class Downloader:
 
         elif prefs.extract_audio:
             if has_ffmpeg:
-                opts["format"] = "bestaudio/best"
+                opts["format"] = audio_format_selector(prefs.audio_language or None)
                 opts["postprocessors"] = [
                     {
                         "key": "FFmpegExtractAudio",
@@ -1093,7 +1788,13 @@ class Downloader:
                     opts["postprocessors"].append({"key": "FFmpegMetadata", "add_metadata": True})
             else:
                 # Without ffmpeg, download best direct audio without extraction
-                opts["format"] = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+                if prefs.audio_language:
+                    opts["format"] = (
+                        f"bestaudio[language^={prefs.audio_language}]/"
+                        "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+                    )
+                else:
+                    opts["format"] = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
 
         else:
             # Video mode: ensure audio and video are NEVER separated
@@ -1101,7 +1802,17 @@ class Downloader:
 
             if has_ffmpeg:
                 # With ffmpeg: download best separate video + audio streams and MERGE them into a single file
-                if prefs.video_quality == "best":
+                if prefs.audio_language:
+                    fmt = format_selector(
+                        prefs.audio_language,
+                        prefer_mp4=container.casefold() == "mp4",
+                    )
+                    if prefs.video_quality != "best":
+                        fmt = fmt.replace(
+                            "bv*",
+                            f"bv*[height<={prefs.video_quality}]",
+                        )
+                elif prefs.video_quality == "best":
                     fmt = "bestvideo+bestaudio/best"
                 else:
                     h = prefs.video_quality
@@ -1146,7 +1857,7 @@ class Downloader:
                             ],
                         }
                     )
-                if prefs.embed_subtitles:
+                if prefs.embed_subtitles and subtitle_plan is None:
                     langs = [s.strip() for s in prefs.subtitle_languages.split(",") if s.strip()]
                     if not langs:
                         langs = ["en"]
@@ -1162,11 +1873,32 @@ class Downloader:
                     opts["postprocessors"].append(
                         {"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False}
                     )
+                if prefs.subtitles_only or subtitle_pass in ("translated", "retry"):
+                    opts.setdefault("postprocessors", [])
+                    opts["postprocessors"].append(
+                        {
+                            "key": "FFmpegSubtitlesConvertor",
+                            "format": "srt",
+                            "when": "before_dl",
+                        }
+                    )
             else:
                 # WITHOUT ffmpeg: yt-dlp CANNOT merge separate video and audio streams!
                 # If we used bestvideo+bestaudio, it would leave two unmerged files.
                 # Therefore, only request a pre-muxed format containing both streams.
-                if prefs.video_quality == "best":
+                if prefs.audio_language:
+                    lang = prefs.audio_language
+                    if not _AUDIO_LANGUAGE_RE.fullmatch(lang):
+                        raise ValueError("Invalid audio language code.")
+                    if prefs.video_quality == "best":
+                        fmt = f"best[language^={lang}][ext=mp4]/best[language^={lang}]/best"
+                    else:
+                        h = prefs.video_quality
+                        fmt = (
+                            f"best[height<={h}][language^={lang}][ext=mp4]/"
+                            f"best[height<={h}][language^={lang}]/best[height<={h}]/best"
+                        )
+                elif prefs.video_quality == "best":
                     fmt = "best[ext=mp4]/best"
                 else:
                     h = prefs.video_quality
@@ -1199,4 +1931,15 @@ class Downloader:
 
 
 # ── Singleton ─────────────────────────────────
-downloader = Downloader(persist_queue=True)
+try:
+    _configured_concurrency = int(settings.get("max_concurrent_downloads", 1) or 1)
+except (TypeError, ValueError):
+    _log.warning("Invalid max_concurrent_downloads setting; using one worker")
+    _configured_concurrency = 1
+_configured_concurrency = max(1, min(4, _configured_concurrency))
+if settings.get("max_concurrent_downloads") != _configured_concurrency:
+    settings.set("max_concurrent_downloads", _configured_concurrency)
+downloader = Downloader(
+    max_concurrent_downloads=_configured_concurrency,
+    persist_queue=True,
+)

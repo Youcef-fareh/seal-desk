@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import threading
+from datetime import date
 
 from src.core import updater
+
+
+def test_ytdlp_version_age_days():
+    assert updater.ytdlp_version_age_days("2026.08.19", date(2026, 12, 4)) == 107
+    assert updater.ytdlp_version_age_days("2026.12.05", date(2026, 12, 4)) == 0
+    assert updater.ytdlp_version_age_days("unknown", date(2026, 12, 4)) is None
 
 
 def test_update_check_prefers_setup_installer(monkeypatch):

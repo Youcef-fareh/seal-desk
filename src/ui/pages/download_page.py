@@ -17,9 +17,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from ...core.downloader import (
+    AudioTrack,
     DownloadPreferences,
     DownloadState,
     DownloadTask,
+    audio_tracks,
     downloader,
 )
 from ...core.ffmpeg_utils import download_ffmpeg_async, is_ffmpeg_available
@@ -166,6 +168,14 @@ class DownloadCard(SealCard):
         )
         self._retry_btn.pack(side="left", padx=(4, 0))
 
+        self._retry_subtitle_btn = SealButton(
+            self._actions_frame,
+            text=t("btn_retry_subtitles"),
+            variant="secondary",
+            command=self._retry_subtitles,
+            height=28,
+        )
+
         self._delete_btn = SealButton(
             self._actions_frame,
             text="🗑",
@@ -213,11 +223,23 @@ class DownloadCard(SealCard):
             font=FONTS["caption"],
             anchor="w",
         )
+        self._error_hint_lbl = tk.Label(
+            self,
+            text="",
+            bg=P["bg_1"],
+            fg=P["text_secondary"],
+            font=FONTS["caption"],
+            anchor="w",
+            justify="left",
+        )
         # Separator
         self._separator = tk.Frame(self, bg=P["divider"], height=1)
         self._separator.pack(fill="x", pady=(pad, 0))
 
         if self.task.subtitle_warning:
+            self._subtitle_warning_lbl.configure(
+                text=" · ".join(self.task.warnings) or t("subtitle_unavailable")
+            )
             self._subtitle_warning_lbl.pack(fill="x", pady=(3, 0), before=self._separator)
 
         self.refresh(self.task)
@@ -282,10 +304,20 @@ class DownloadCard(SealCard):
         self._url_lbl.configure(text=url_display)
 
         if task.subtitle_warning:
-            self._subtitle_warning_lbl.configure(text=t("subtitle_unavailable"))
+            self._subtitle_warning_lbl.configure(
+                text=" · ".join(task.warnings) or t("subtitle_unavailable")
+            )
             self._subtitle_warning_lbl.pack(fill="x", pady=(3, 0), before=self._separator)
         else:
             self._subtitle_warning_lbl.pack_forget()
+
+        if task.error_hint:
+            hint_key = f"failure_hint_{task.failure_kind.casefold()}"
+            hint_text = t(hint_key) if task.failure_kind else task.error_hint
+            self._error_hint_lbl.configure(text=hint_text)
+            self._error_hint_lbl.pack(fill="x", pady=(3, 0), before=self._separator)
+        else:
+            self._error_hint_lbl.pack_forget()
 
         self._pbar.set_progress(task.progress)
 
@@ -323,6 +355,15 @@ class DownloadCard(SealCard):
             self._retry_btn.pack(side="left", padx=(4, 0))
         else:
             self._retry_btn.pack_forget()
+
+        if (
+            task.state == DownloadState.COMPLETED
+            and task.url
+            and task.subtitle_state in ("PENDING_RETRY", "FAILED")
+        ):
+            self._retry_subtitle_btn.pack(side="left", padx=(4, 0))
+        else:
+            self._retry_subtitle_btn.pack_forget()
 
         if task.state == DownloadState.COMPLETED and task.output_path:
             self._folder_btn.pack(side="left", padx=(4, 0))
@@ -362,6 +403,10 @@ class DownloadCard(SealCard):
         if self.task.state != DownloadState.ERROR or not self.task.url:
             return
         downloader.retry_download(self.task.task_id)
+
+    def _retry_subtitles(self) -> None:
+        if self.task.state == DownloadState.COMPLETED and self.task.url:
+            downloader.retry_subtitles(self.task.task_id)
 
     def _delete(self) -> None:
         self._on_delete(self.task.task_id)
@@ -420,6 +465,7 @@ class DownloadPage(tk.Frame):
             embed_subtitles=s.get("embed_subtitles"),
             subtitle_source=s.get("subtitle_source", "manual"),
             subtitle_languages=s.get("subtitle_languages"),
+            audio_language=s.get("audio_language", ""),
             output_dir=s.get("output_dir"),
             output_template=s.get("output_template"),
             playlist_subdir=s.get("playlist_subdir"),
@@ -547,6 +593,20 @@ class DownloadPage(tk.Frame):
         self._af_menu = tk.OptionMenu(opts_row, self._audio_fmt_var, *audio_fmts)
         self._style_menu(self._af_menu)
         self._af_menu.pack(side="left")
+
+        self._audio_tracks: list[AudioTrack] = []
+        self._audio_track_formats: list[dict] = []
+        self._audio_language_values: dict[str, str] = {}
+        self._audio_language_lbl = SealLabel(
+            opts_row,
+            t("label_audio_language"),
+            style="body",
+            color="text_secondary",
+            bg=P["bg_1"],
+        )
+        self._audio_language_var = tk.StringVar(value="")
+        self._audio_language_menu = tk.OptionMenu(opts_row, self._audio_language_var, "")
+        self._style_menu(self._audio_language_menu)
 
         # Output folder picker
         self._out_btn = SealButton(
@@ -1014,6 +1074,11 @@ class DownloadPage(tk.Frame):
         prefs.video_codec = self._codec_var.get()
         prefs.subtitle_source = self._sub_src_var.get()
         prefs.subtitle_languages = settings.get("subtitle_languages", "en")
+        prefs.audio_language = self._audio_language_values.get(
+            self._audio_language_var.get(),
+            settings.get("audio_language", ""),
+        )
+        settings.set("audio_language", prefs.audio_language)
         return prefs
 
     # Accepts any syntactically valid HTTP(S) URL — platform validation is
@@ -1124,6 +1189,17 @@ class DownloadPage(tk.Frame):
                     "download_mode": "subtitles"
                     if getattr(task, "is_subtitles", False)
                     else ("audio" if task.is_audio else "video"),
+                    "subtitle_state": task.subtitle_state,
+                    "subtitle_reason": task.subtitle_reason,
+                    "subtitle_attempts": task.subtitle_attempts,
+                    "warnings": list(task.warnings),
+                    "subtitle_languages": task.prefs.subtitle_languages,
+                    "subtitle_source": task.prefs.subtitle_source,
+                    "embed_subtitles": task.prefs.embed_subtitles,
+                    "subtitle_output_dir": task.prefs.output_dir,
+                    "subtitle_output_template": task.prefs.output_template,
+                    "subtitle_playlist_subdir": task.prefs.playlist_subdir,
+                    "audio_language": task.prefs.audio_language,
                 }
             )
             if settings.get("desktop_notifications", True):
@@ -1265,6 +1341,57 @@ class DownloadPage(tk.Frame):
         self._sub_src_var.set(val)
         settings.set("subtitle_source", val)
 
+    def _update_audio_tracks(self, formats: list[dict]) -> None:
+        self._audio_track_formats = list(formats)
+        self._audio_tracks = audio_tracks(formats)
+        menu = self._audio_language_menu["menu"]
+        menu.delete(0, "end")
+        self._audio_language_values.clear()
+
+        original_label = t("audio_original_default")
+        self._audio_language_values[original_label] = ""
+        menu.add_command(
+            label=original_label,
+            command=lambda label=original_label: self._select_audio_language(label),
+        )
+
+        for track in self._audio_tracks:
+            if track.is_original:
+                label = t("audio_original_track", language=track.language)
+            else:
+                label = f"{track.label} ({track.language})"
+            if track.is_auto_dub:
+                label = f"{label} {t('audio_auto_dub')}"
+            self._audio_language_values[label] = track.language
+            menu.add_command(
+                label=label,
+                command=lambda choice=label: self._select_audio_language(choice),
+            )
+
+        saved_language = settings.get("audio_language", "")
+        selected = next(
+            (
+                label
+                for label, language in self._audio_language_values.items()
+                if language == saved_language
+            ),
+            original_label,
+        )
+        self._audio_language_var.set(selected)
+        self._update_audio_language_visibility()
+
+    def _select_audio_language(self, label: str) -> None:
+        self._audio_language_var.set(label)
+        settings.set("audio_language", self._audio_language_values.get(label, ""))
+
+    def _update_audio_language_visibility(self) -> None:
+        if len(self._audio_tracks) <= 1 or self._mode_var.get() == "subtitles":
+            self._audio_language_lbl.pack_forget()
+            self._audio_language_menu.pack_forget()
+            return
+        self._audio_language_lbl.pack(side="left", padx=(SPACING["md"], SPACING["xs"]))
+        self._audio_language_menu.pack(side="left")
+
     def _update_opts_visibility(self) -> None:
         mode = self._mode_var.get()
         if mode == "video":
@@ -1274,6 +1401,7 @@ class DownloadPage(tk.Frame):
             self._c_menu.pack(side="left")
             self._format_lbl.pack_forget()
             self._af_menu.pack_forget()
+            self._update_audio_language_visibility()
         elif mode == "audio":
             self._quality_lbl.pack_forget()
             self._q_menu.pack_forget()
@@ -1281,6 +1409,7 @@ class DownloadPage(tk.Frame):
             self._c_menu.pack_forget()
             self._format_lbl.pack(side="left", padx=(SPACING["md"], SPACING["xs"]))
             self._af_menu.pack(side="left")
+            self._update_audio_language_visibility()
         else:  # subtitles
             self._quality_lbl.pack_forget()
             self._q_menu.pack_forget()
@@ -1288,6 +1417,8 @@ class DownloadPage(tk.Frame):
             self._c_menu.pack_forget()
             self._format_lbl.pack_forget()
             self._af_menu.pack_forget()
+            self._audio_language_lbl.pack_forget()
+            self._audio_language_menu.pack_forget()
 
     def _pick_output_dir(self) -> None:
         d = filedialog.askdirectory(initialdir=settings.get("output_dir"))
@@ -1307,11 +1438,11 @@ class DownloadPage(tk.Frame):
         if not self._validate_url(url):
             return
 
+        prefs = self._collect_current_prefs()
         self._pick_fmt_btn.configure_text(f"⏳ {t('status_checking')}")
 
         def fetch() -> None:
             try:
-                import yt_dlp
 
                 ydl_opts = {
                     "skip_download": True,
@@ -1319,11 +1450,9 @@ class DownloadPage(tk.Frame):
                     "no_warnings": True,
                     "logger": YtDlpLogger(),
                 }
-                if settings.get("proxy"):
-                    ydl_opts["proxy"] = settings.get("proxy")
-                if settings.get("cookies_file"):
-                    ydl_opts["cookiefile"] = settings.get("cookies_file")
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                if prefs.proxy:
+                    ydl_opts["proxy"] = prefs.proxy
+                with downloader.open_youtube_dl(prefs, ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=False)
                 self.after(0, lambda: self._show_format_modal(url, info))
             except Exception as exc:  # noqa: BLE001
@@ -1340,6 +1469,7 @@ class DownloadPage(tk.Frame):
 
     def _show_format_modal(self, url: str, info: dict) -> None:
         formats = info.get("formats", [])
+        self._update_audio_tracks(formats)
         if not formats:
             messagebox.showinfo(t("format_picker_title"), "No separate formats found.")
             return
@@ -1464,11 +1594,11 @@ class DownloadPage(tk.Frame):
         if not self._validate_url(url):
             return
 
+        prefs = self._collect_current_prefs()
         self._pick_pl_btn.configure_text(f"⏳ {t('status_checking')}")
 
         def fetch() -> None:
             try:
-                import yt_dlp
 
                 ydl_opts = {
                     "extract_flat": "in_playlist",
@@ -1477,11 +1607,9 @@ class DownloadPage(tk.Frame):
                     "no_warnings": True,
                     "logger": YtDlpLogger(),
                 }
-                if settings.get("proxy"):
-                    ydl_opts["proxy"] = settings.get("proxy")
-                if settings.get("cookies_file"):
-                    ydl_opts["cookiefile"] = settings.get("cookies_file")
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                if prefs.proxy:
+                    ydl_opts["proxy"] = prefs.proxy
+                with downloader.open_youtube_dl(prefs, ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=False)
                 self.after(0, lambda: self._show_playlist_modal(info))
             except Exception as exc:  # noqa: BLE001
@@ -1633,6 +1761,8 @@ class DownloadPage(tk.Frame):
         self._quality_lbl.configure_text(t("video_quality"))
         self._codec_lbl.configure_text(t("video_codec"))
         self._format_lbl.configure_text(t("audio_format"))
+        self._audio_language_lbl.configure_text(t("label_audio_language"))
+        self._update_audio_tracks(self._audio_track_formats)
         self._out_btn.configure_text(f"📁  {t('output_folder')}")
         self._list_title.configure_text(t("downloads_header"))
         self._clear_btn.configure_text(t("btn_clear_done"))

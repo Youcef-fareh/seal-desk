@@ -5,16 +5,26 @@ Tests core downloader, sequential queue, pause/resume, deletion, i18n, updater, 
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
+
+import pytest
 
 from src.core.downloader import (
     Downloader,
     DownloadPreferences,
     DownloadState,
     DownloadTask,
+    SubtitlePlan,
+    YtDlpFailureKind,
     _fmt_bytes,
     _fmt_eta,
     _fmt_speed,
+    audio_format_selector,
+    audio_tracks,
+    classify_ytdlp_failure,
+    format_selector,
+    plan_subtitles,
 )
 from src.core.ffmpeg_utils import get_ffmpeg_path, is_ffmpeg_available
 from src.core.i18n import get_language, is_rtl, set_language, t
@@ -42,6 +52,280 @@ def test_fmt_eta():
     assert _fmt_eta(61) == "01:01"
     assert _fmt_eta(3661) == "1:01:01"
     assert _fmt_eta(0) == "00:00"
+
+
+def test_classify_ytdlp_failure_uses_first_real_error():
+    failure = classify_ytdlp_failure(
+        [
+            "[yt-dlp output] T: ERROR: Unable to download subtitles: HTTP Error 429: Too Many Requests",
+            "[yt-dlp output] T: During handling of the above exception, another exception occurred:",
+            "[yt-dlp output] T: OSError: [Errno 9] Bad file descriptor",
+            '[yt-dlp output] T: File "yt_dlp\\cookies.py", in save_cookies',
+        ]
+    )
+    assert failure.kind == YtDlpFailureKind.RATE_LIMITED
+    assert "429" in failure.headline
+
+
+def test_classify_ytdlp_failure_other_categories():
+    assert (
+        classify_ytdlp_failure(
+            ["ERROR: Sign in to confirm you’re not a bot"]
+        ).kind
+        == YtDlpFailureKind.BOT_CHECK
+    )
+    assert (
+        classify_ytdlp_failure(
+            ["WARNING: n challenge solving failed: Some formats may be missing"]
+        ).kind
+        == YtDlpFailureKind.JS_CHALLENGE
+    )
+    assert (
+        classify_ytdlp_failure(
+            ["OSError: [Errno 9] Bad file descriptor", "File in save_cookies"]
+        ).kind
+        == YtDlpFailureKind.COOKIE_FILE_IO
+    )
+    assert classify_ytdlp_failure([]).kind == YtDlpFailureKind.UNKNOWN
+
+
+def test_subtitle_planner_splits_translated_and_prefers_manual():
+    plan = plan_subtitles(
+        {
+            "language": "en",
+            "subtitles": {"en": [{}], "ar": [{}]},
+            "automatic_captions": {
+                "en-orig": [{}],
+                "ar": [{}],
+                "fr": [{}],
+            },
+        },
+        "en,ar,fr",
+        "both",
+    )
+    assert plan.safe_manual == ["ar", "en"]
+    assert plan.safe_auto == []
+    assert plan.translated_auto == ["fr"]
+
+
+def test_subtitle_planner_caps_all_translated_languages():
+    captions = {f"lang-{index}": [{}] for index in range(7)}
+    plan = plan_subtitles({"automatic_captions": captions}, "all", "auto")
+    assert len(plan.translated_auto) == 5
+    assert plan.cap_applied is True
+
+
+def test_audio_track_parser_and_selector_validation():
+    tracks = audio_tracks(
+        [
+            {
+                "format_id": "100",
+                "vcodec": "none",
+                "acodec": "opus",
+                "language": "es",
+                "format_note": "Original",
+            },
+            {
+                "format_id": "101",
+                "vcodec": "none",
+                "acodec": "opus",
+                "language": "es",
+                "format_note": "dubbed-auto",
+            },
+            {
+                "format_id": "102",
+                "vcodec": "none",
+                "acodec": "opus",
+                "language": "es",
+                "format_note": "dubbed-auto",
+            },
+            {"format_id": "103", "vcodec": "none", "acodec": "opus"},
+            {"format_id": "104", "vcodec": "avc1", "acodec": "opus", "language": "de"},
+        ]
+    )
+    assert [(track.language, track.is_original, track.is_auto_dub) for track in tracks] == [
+        ("es", True, False),
+        ("es", False, True),
+    ]
+    assert tracks[1].format_ids == ("101", "102")
+    assert format_selector(None) == "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+    assert "ba[language^=es]" in format_selector("es")
+    assert audio_format_selector("es") == "bestaudio[language^=es]/bestaudio/best"
+    with pytest.raises(ValueError):
+        format_selector("es;rm")
+
+
+def test_cookie_copy_is_private_to_one_ytdlp_context_and_removed(tmp_path, monkeypatch):
+    source = tmp_path / "cookies.txt"
+    source.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    options_seen = []
+
+    class FakeYDL:
+        def __init__(self, options):
+            options_seen.append(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYDL)
+    dl = Downloader()
+    prefs = DownloadPreferences(cookies_file=str(source))
+    with dl.open_youtube_dl(prefs, {}) as _:
+        copy_path = Path(options_seen[-1]["cookiefile"])
+        assert copy_path != source
+        assert copy_path.read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
+        assert copy_path.exists()
+    assert not copy_path.exists()
+
+    with pytest.raises(RuntimeError):
+        with dl.open_youtube_dl(prefs, {}):
+            copy_path = Path(options_seen[-1]["cookiefile"])
+            raise RuntimeError("fake failure")
+    assert not copy_path.exists()
+
+
+def test_retry_subtitles_requeues_a_completed_pending_task(monkeypatch):
+    dl = Downloader()
+    task = DownloadTask(
+        url="https://example.com/watch?v=fixture",
+        state=DownloadState.COMPLETED,
+        subtitle_state="PENDING_RETRY",
+    )
+    dl._tasks[task.task_id] = task
+    started = []
+    monkeypatch.setattr(dl, "start_queue", lambda: started.append(True))
+
+    assert dl.retry_subtitles(task.task_id) is True
+    assert task.state == DownloadState.QUEUED
+    assert task.subtitle_retry_only is True
+    assert started == [True]
+    assert dl.retry_subtitles(task.task_id) is False
+
+
+def test_runtime_download_concurrency_is_limited_to_four():
+    dl = Downloader(max_concurrent_downloads=8)
+    assert dl._max_concurrent == 4
+    dl.set_max_concurrent(0)
+    assert dl._max_concurrent == 1
+
+
+def test_increasing_runtime_concurrency_fills_available_slots(monkeypatch):
+    dl = Downloader(max_concurrent_downloads=1)
+    dl._queue_running = True
+    process_calls = []
+    monkeypatch.setattr(dl, "_process_next_in_queue", lambda: process_calls.append(True))
+
+    dl.set_max_concurrent(3)
+
+    assert len(process_calls) == 3
+
+
+def test_translated_subtitle_pass_builds_srt_conversion_opts(monkeypatch, tmp_path):
+    monkeypatch.setattr("src.core.downloader.get_ffmpeg_path", lambda: "ffmpeg")
+    prefs = DownloadPreferences(output_dir=str(tmp_path))
+    opts = Downloader()._build_opts(
+        DownloadTask(),
+        prefs,
+        threading.Event(),
+        threading.Event(),
+        subtitle_plan=SubtitlePlan(translated_auto=["fr"]),
+        subtitle_pass="translated",
+    )
+
+    assert opts["skip_download"] is True
+    assert opts["writeautomaticsub"] is True
+    assert opts["subtitleslangs"] == ["fr"]
+    assert {
+        "key": "FFmpegSubtitlesConvertor",
+        "format": "srt",
+        "when": "before_dl",
+    } in opts["postprocessors"]
+
+
+def test_audio_fallback_notice_uses_selected_audio_format():
+    task = DownloadTask()
+    prefs = DownloadPreferences(audio_language="es")
+    Downloader._record_audio_fallback(
+        task,
+        prefs,
+        {
+            "formats": [{"format_id": "140", "language": "en", "vcodec": "none"}],
+            "requested_downloads": [
+                {"format_id": "140", "language": "en", "vcodec": "none", "acodec": "opus"}
+            ],
+        },
+        [],
+    )
+    assert task.warnings == [
+        "Requested dub not available for this video; original audio was used."
+    ]
+
+
+def test_translated_429_does_not_fail_completed_media(monkeypatch, tmp_path):
+    import yt_dlp
+
+    monkeypatch.setattr(
+        "src.core.downloader.TRANSLATED_SUBTITLE_BACKOFF_SECONDS",
+        (0, 0),
+    )
+    monkeypatch.setattr(
+        "src.core.downloader.TRANSLATED_SUBTITLE_MIN_GAP_SECONDS",
+        0,
+    )
+    options_seen = []
+
+    class FakeYDL:
+        def __init__(self, options):
+            self.options = options
+            options_seen.append(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {
+                "title": "Sample",
+                "language": "en",
+                "automatic_captions": {"en-orig": [{}], "ar": [{}]},
+            }
+
+        def download(self, urls):
+            if self.options.get("subtitleslangs") == ["ar"]:
+                raise yt_dlp.utils.DownloadError(
+                    "Unable to download video subtitles for 'ar': HTTP Error 429: Too Many Requests"
+                )
+
+    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYDL)
+    dl = Downloader()
+    prefs = DownloadPreferences(
+        embed_subtitles=True,
+        subtitle_source="auto",
+        subtitle_languages="en,ar",
+        output_dir=str(tmp_path),
+    )
+    task = DownloadTask(url="https://example.com/watch?v=fixture", prefs=prefs)
+    dl._tasks[task.task_id] = task
+
+    dl._worker(task, prefs, threading.Event(), threading.Event())
+
+    pass1 = next(options for options in options_seen if options.get("subtitleslangs") == ["en-orig"])
+    pass2_attempts = [
+        options
+        for options in options_seen
+        if options.get("skip_download") and options.get("subtitleslangs") == ["ar"]
+    ]
+    assert pass1.get("writeautomaticsub") is True
+    assert len(pass2_attempts) == 3
+    assert all(options.get("skip_download") is True for options in pass2_attempts)
+    assert task.state == DownloadState.COMPLETED
+    assert task.subtitle_state == "PENDING_RETRY"
+    assert task.subtitle_warning is True
 
 
 # ──────────────────────────────────────────────
@@ -253,12 +537,12 @@ def test_ffmpeg_utils():
 
 
 def test_updater_version_check():
-    assert CURRENT_VERSION == "1.5.5"
+    assert CURRENT_VERSION == "1.5.6"
     assert is_newer_version("v1.5.1") is False
     assert is_newer_version("v1.5.2") is False
     assert is_newer_version("v1.5.3") is False
     assert is_newer_version("v1.5.4") is False
-    assert is_newer_version("v1.5.6") is True
+    assert is_newer_version("v1.5.7") is True
 
     assert _parse_version_tuple("v1.2.0") == (1, 2, 0)
     assert _parse_version_tuple("1.0.0") == (1, 0, 0)
@@ -320,6 +604,42 @@ def test_settings_clear_history():
     s._data["history"] = [{"url": "x"}]
     s.clear_history()
     assert s.get_history() == []
+
+
+def test_settings_backup_excludes_local_paths_but_includes_audio_language(monkeypatch, tmp_path):
+    from src.core.settings import Settings
+
+    monkeypatch.setattr("src.core.settings._config_path", lambda: tmp_path / "settings.json")
+    s = Settings()
+    s._data.update(
+        {
+            "audio_language": "es",
+            "cookies_file": "C:\\private\\cookies.txt",
+            "output_dir": "C:\\private\\downloads",
+            "history": [{"output": "C:\\private\\downloads\\video.mp4"}],
+            "pending_downloads": [{"prefs": {"cookies_file": "C:\\private\\cookies.txt"}}],
+        }
+    )
+
+    backup = s.export_data()
+    assert backup["audio_language"] == "es"
+    assert "cookies_file" not in backup
+    assert "output_dir" not in backup
+    assert "history" not in backup
+    assert "pending_downloads" not in backup
+
+    s.import_data({"audio_language": "fr", "cookies_file": "C:\\backup\\cookies.txt"})
+    assert s.get("audio_language") == "fr"
+    assert s.get("cookies_file") == "C:\\private\\cookies.txt"
+
+
+def test_legacy_history_entries_remain_readable():
+    from src.core.settings import Settings
+
+    s = Settings()
+    legacy = {"url": "https://example.com", "title": "Old entry"}
+    s._data["history"] = [legacy]
+    assert s.get_history() == [legacy]
 
 
 def test_video_codec_opts():
@@ -527,7 +847,7 @@ def test_embedded_subtitle_failure_retries_media_without_subtitles(monkeypatch):
             pass
 
         def extract_info(self, url, download=False):
-            return {"title": "Video without subtitles"}
+            return {"title": "Video with subtitles", "subtitles": {"en": [{}]}}
 
         def download(self, urls):
             if options_seen[-1].get("writesubtitles"):
@@ -536,12 +856,12 @@ def test_embedded_subtitle_failure_retries_media_without_subtitles(monkeypatch):
     monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYDL)
     dl._worker(task, prefs, threading.Event(), threading.Event())
 
-    assert len(options_seen) == 2
-    assert options_seen[0].get("writesubtitles") is True
-    assert not options_seen[1].get("writesubtitles")
+    assert len(options_seen) == 3
+    assert options_seen[1].get("writesubtitles") is True
+    assert not options_seen[2].get("writesubtitles")
     assert task.state == DownloadState.COMPLETED
     assert task.subtitle_warning is True
-    assert task.title == "Video without subtitles"
+    assert task.title == "Video with subtitles"
 
 
 def test_embedded_subtitle_http_error_survives_cookie_save_failure(monkeypatch):
@@ -568,7 +888,11 @@ def test_embedded_subtitle_http_error_survives_cookie_save_failure(monkeypatch):
                 raise OSError(9, "Bad file descriptor")
 
         def extract_info(self, url, download=False):
-            return {"title": "Video with subtitles", "subtitles": {"ar": [{}]}}
+            return {
+                "title": "Video with subtitles",
+                "subtitles": {"ar": [{}]},
+                "language": "en",
+            }
 
         def download(self, urls):
             if self.opts.get("writesubtitles"):
@@ -579,9 +903,9 @@ def test_embedded_subtitle_http_error_survives_cookie_save_failure(monkeypatch):
     monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYDL)
     dl._worker(task, prefs, threading.Event(), threading.Event())
 
-    assert len(options_seen) == 2
-    assert options_seen[0].get("writesubtitles") is True
-    assert not options_seen[1].get("writesubtitles")
+    assert len(options_seen) == 3
+    assert options_seen[1].get("writesubtitles") is True
+    assert not options_seen[2].get("writesubtitles")
     assert task.state == DownloadState.COMPLETED
     assert task.subtitle_warning is True
 
@@ -615,10 +939,9 @@ def test_missing_subtitles_still_completes_media_download(monkeypatch):
     dl._worker(task, prefs, threading.Event(), threading.Event())
 
     assert len(options_seen) == 2
-    assert options_seen[0].get("writesubtitles") is True
     assert not options_seen[1].get("writesubtitles")
     assert task.state == DownloadState.COMPLETED
-    assert task.subtitle_warning is True
+    assert task.subtitle_warning is False
 
 
 def test_playlist_without_subtitles_retries_without_embedding(monkeypatch):
@@ -650,10 +973,9 @@ def test_playlist_without_subtitles_retries_without_embedding(monkeypatch):
     dl._worker(task, prefs, threading.Event(), threading.Event())
 
     assert len(options_seen) == 2
-    assert options_seen[0].get("writesubtitles") is True
     assert not options_seen[1].get("writesubtitles")
     assert task.state == DownloadState.COMPLETED
-    assert task.subtitle_warning is True
+    assert task.subtitle_warning is False
 
 
 def test_video_download_does_not_retry_youtube_reload_error(monkeypatch):

@@ -167,6 +167,14 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
                 embed_subtitles=embed_subtitles,
                 subtitle_source=subtitle_source,
                 subtitle_languages=subtitle_languages,
+                audio_language=str(
+                    (
+                        payload.get("audio_language")
+                        if "audio_language" in payload
+                        else settings.get("audio_language", "")
+                    )
+                    or ""
+                ),
                 output_dir=_output_dir,
                 embed_metadata=bool(settings.get("embed_metadata", True)),
                 embed_thumbnail=bool(settings.get("embed_thumbnail", True)),

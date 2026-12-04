@@ -98,8 +98,8 @@ if sys.platform == "darwin":
         bundle_identifier="com.sealdesktop.app",
         info_plist={
             "CFBundleDisplayName": "Seal Desktop",
-            "CFBundleVersion": "1.5.5",
-            "CFBundleShortVersionString": "1.5.5",
+            "CFBundleVersion": "1.5.6",
+            "CFBundleShortVersionString": "1.5.6",
             "NSHighResolutionCapable": True,
         },
     )

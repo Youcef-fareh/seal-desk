@@ -5,15 +5,23 @@ Shell layout: sidebar + page router, bilingual support (EN/AR), and startup auto
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import messagebox
 
 from ..core.api_server import ApiServer
 from ..core.clipboard_monitor import ClipboardMonitor
+from ..core.downloader import DownloadPreferences, downloader
 from ..core.i18n import add_language_listener, remove_language_listener, set_language, t
 from ..core.settings import settings
-from ..core.updater import CURRENT_VERSION, AppReleaseInfo, check_app_update
+from ..core.updater import (
+    CURRENT_VERSION,
+    AppReleaseInfo,
+    check_app_update,
+    get_ytdlp_version,
+    ytdlp_version_age_days,
+)
 from .pages.download_page import DownloadPage
 from .pages.history_page import HistoryPage
 from .pages.settings_page import SettingsPage
@@ -123,6 +131,7 @@ class AppShell(tk.Frame):
         self._nav_items: dict[str, NavItem] = {}
         self._pages: dict[str, tk.Frame] = {}
         self._latest_release_info: AppReleaseInfo | None = None
+        self._ytdlp_version_info: tuple[str, int] | None = None
 
         # Initialize language from settings
         set_language(settings.get("language", "en"))
@@ -152,6 +161,7 @@ class AppShell(tk.Frame):
         # Startup auto-updater check
         if settings.get("auto_check_updates", True):
             self.after(3000, self._check_startup_update)
+        self.after(500, self._check_startup_ytdlp_age)
 
     def destroy(self) -> None:
         if self._api_server:
@@ -175,6 +185,8 @@ class AppShell(tk.Frame):
         self._navigate(self._current_page)
         if self._latest_release_info:
             self._show_update_banner(self._latest_release_info)
+        if self._ytdlp_version_info:
+            self._show_ytdlp_age_warning(*self._ytdlp_version_info)
 
     def _build_sidebar(self) -> None:
         sidebar = tk.Frame(self, bg=P["bg_1"], width=SIDEBAR_WIDTH)
@@ -288,6 +300,34 @@ class AppShell(tk.Frame):
         )
         self._update_banner_dismiss.pack(side="right", padx=(0, SPACING["sm"]))
 
+        self._ytdlp_banner = tk.Frame(
+            self._content, bg=P["bg_2"], padx=SPACING["md"], pady=SPACING["sm"]
+        )
+        self._ytdlp_banner_lbl = tk.Label(
+            self._ytdlp_banner,
+            text="",
+            bg=P["bg_2"],
+            fg=P["warning"],
+            font=FONTS["body"],
+        )
+        self._ytdlp_banner_lbl.pack(side="left", fill="x", expand=True)
+        self._ytdlp_banner_btn = SealButton(
+            self._ytdlp_banner,
+            text=t("btn_open_settings"),
+            variant="secondary",
+            command=lambda: self._navigate("settings"),
+            height=28,
+        )
+        self._ytdlp_banner_btn.pack(side="right")
+        SealButton(
+            self._ytdlp_banner,
+            text="✕",
+            variant="ghost",
+            command=self._ytdlp_banner.pack_forget,
+            height=28,
+            width=28,
+        ).pack(side="right", padx=(0, SPACING["sm"]))
+
     def _navigate(self, page_id: str) -> None:
         if page_id == self._current_page and page_id in self._pages:
             p = self._pages[page_id]
@@ -316,6 +356,7 @@ class AppShell(tk.Frame):
                     self._content,
                     self._navigate,
                     redownload_callback=self._on_redownload_from_history,
+                    retry_subtitles_callback=self._on_retry_subtitles_from_history,
                 )
             else:
                 page = page_cls(self._content, self._navigate)
@@ -353,6 +394,36 @@ class AppShell(tk.Frame):
         if p and hasattr(p, "set_url"):
             p.set_url(url)
 
+    def _on_retry_subtitles_from_history(self, entry: dict) -> None:
+        url = entry.get("url")
+        if not isinstance(url, str) or not url:
+            return
+        self._navigate("download")
+        prefs = DownloadPreferences(
+            extract_audio=entry.get("download_mode") == "audio",
+            subtitles_only=entry.get("download_mode") == "subtitles",
+            download_mode=entry.get("download_mode", "video"),
+            embed_subtitles=bool(entry.get("embed_subtitles", False)),
+            subtitle_source=entry.get("subtitle_source", settings.get("subtitle_source", "both")),
+            subtitle_languages=entry.get(
+                "subtitle_languages", settings.get("subtitle_languages", "en")
+            ),
+            output_dir=entry.get("subtitle_output_dir") or settings.get("output_dir"),
+            output_template=entry.get("subtitle_output_template")
+            or settings.get("output_template"),
+            playlist_subdir=bool(
+                entry.get("subtitle_playlist_subdir", settings.get("playlist_subdir", True))
+            ),
+            proxy=settings.get("proxy", ""),
+            cookies_file=settings.get("cookies_file", ""),
+        )
+        downloader.queue_subtitle_retry(
+            url,
+            prefs,
+            str(entry.get("title") or url),
+            str(entry.get("output") or ""),
+        )
+
     def _trigger_download_shortcut(self) -> None:
         if self._current_page == "download":
             p = self._pages.get("download")
@@ -378,6 +449,36 @@ class AppShell(tk.Frame):
                 self.after(0, lambda: self._show_update_banner(info))
 
         check_app_update(on_result)
+
+    def _check_startup_ytdlp_age(self) -> None:
+        def check() -> None:
+            version = get_ytdlp_version()
+            age_days = ytdlp_version_age_days(version)
+            if age_days is not None and age_days > 30:
+                try:
+                    self.after(
+                        0,
+                        lambda: self._show_ytdlp_age_warning(version, age_days),
+                    )
+                except tk.TclError:
+                    return
+
+        threading.Thread(target=check, daemon=True, name="seal-ytdlp-age").start()
+
+    def _show_ytdlp_age_warning(self, version: str, age_days: int) -> None:
+        self._ytdlp_version_info = (version, age_days)
+        self._ytdlp_banner_lbl.configure(
+            text=t("ytdlp_stale_banner", version=version, days=age_days)
+        )
+        pack_kwargs: dict = {"fill": "x", "side": "top"}
+        current_page_widget = self._pages.get(self._current_page)
+        if (
+            current_page_widget
+            and current_page_widget.winfo_exists()
+            and current_page_widget.winfo_manager() == "pack"
+        ):
+            pack_kwargs["before"] = current_page_widget
+        self._ytdlp_banner.pack(**pack_kwargs)
 
     def _show_update_banner(self, info: AppReleaseInfo) -> None:
         self._latest_release_info = info
@@ -409,6 +510,15 @@ class AppShell(tk.Frame):
         """Update navigation text when language switches."""
         self._logo_sub.configure(text=t("app_subtitle"))
         self._version_lbl.configure(text=t("app_footer"))
+        self._ytdlp_banner_btn.configure_text(t("btn_open_settings"))
+        if self._ytdlp_version_info:
+            self._ytdlp_banner_lbl.configure(
+                text=t(
+                    "ytdlp_stale_banner",
+                    version=self._ytdlp_version_info[0],
+                    days=self._ytdlp_version_info[1],
+                )
+            )
         if "download" in self._nav_items:
             self._nav_items["download"].set_label(t("nav_download"))
         if "history" in self._nav_items:

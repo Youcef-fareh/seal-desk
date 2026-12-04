@@ -30,7 +30,8 @@ Download from **1000+ sites** including YouTube, SoundCloud, Twitch, Twitter/X, 
 | 🎵 **Audio Extraction** | MP3, M4A, OPUS, FLAC, WAV |
 | 📂 **Playlist Support** | Download full playlists with organized subdirectories |
 | 🏷 **Metadata Embedding** | Titles, artists, thumbnails, chapters |
-| 📝 **Subtitle Embedding** | Download & embed subtitles in your language |
+| 📝 **Reliable Subtitles** | Save manual/original captions with the media; translated auto-captions run separately and can be retried if rate-limited |
+| 🔊 **Audio Language / Dubs** | Choose an available audio language or YouTube auto-dub; Seal falls back to original audio with a notice |
 | 📋 **History** | Searchable, timestamped download history with folder quick-open |
 | ⚡ **Fast Downloads** | Concurrent fragments + optional aria2c integration |
 | 🌐 **Proxy Support** | HTTP/HTTPS/SOCKS proxy support |
@@ -149,6 +150,25 @@ user's system.
 The pending download queue is saved locally and restored on the next launch.
 Use **Export Diagnostics** on the download page to share a sanitized log copy;
 the original application log is not modified.
+
+### Subtitles and audio language
+
+When subtitles are enabled, Seal downloads available manual and original-language
+captions with the media. Translated auto-captions are fetched afterward as
+sidecars, separately from the media download. A YouTube `HTTP Error 429` on that
+second pass does not fail a completed video: the queue shows the cause and a
+**Retry subtitles** action. “All languages” is capped to five translated
+languages per run to avoid requesting an unbounded set.
+
+Use **Pick Format** to load the video's available audio tracks. When there are
+multiple tracks, the **Audio language** selector includes original audio and
+available dubs. If the requested language is unavailable, Seal uses the
+original track and displays a warning. A non-blocking startup notice appears
+when the installed yt-dlp build is more than 30 days old; updating remains a
+manual action in Settings.
+
+Settings backups include the selected audio language, but exclude cookie paths,
+output paths, download history, and pending queue data.
 
 ## 🗂 Project Structure
 
