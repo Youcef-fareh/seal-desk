@@ -98,13 +98,22 @@ def classify_ytdlp_failure(output_lines: list[str] | str) -> YtDlpFailure:
     meaningful_errors = [
         line
         for line in errors
-        if not ("bad file descriptor" in line.casefold() and "save_cookies" in "\n".join(output).casefold())
+        if not (
+            "bad file descriptor" in line.casefold()
+            and "save_cookies" in "\n".join(output).casefold()
+        )
     ]
     cookie_failure = "bad file descriptor" in "\n".join(output).casefold() and (
         "save_cookies" in "\n".join(output).casefold()
     )
-    headline = meaningful_errors[0] if meaningful_errors else (
-        errors[0] if errors else (output[0] if output else "yt-dlp did not provide an error message.")
+    headline = (
+        meaningful_errors[0]
+        if meaningful_errors
+        else (
+            errors[0]
+            if errors
+            else (output[0] if output else "yt-dlp did not provide an error message.")
+        )
     )
     searchable = headline.casefold()
     full_output = "\n".join(output).casefold()
@@ -132,14 +141,14 @@ def classify_ytdlp_failure(output_lines: list[str] | str) -> YtDlpFailure:
     ):
         kind = YtDlpFailureKind.JS_CHALLENGE
         hint = "Some formats may be missing; update the app/yt-dlp and check JavaScript runtime support."
-    elif (
-        cookie_failure and not meaningful_errors
-    ) or (
+    elif (cookie_failure and not meaningful_errors) or (
         "cookies file" in searchable
         and ("does not exist" in searchable or "private copy" in searchable)
     ):
         kind = YtDlpFailureKind.COOKIE_FILE_IO
-        headline = next((line for line in output if "bad file descriptor" in line.casefold()), headline)
+        headline = next(
+            (line for line in output if "bad file descriptor" in line.casefold()), headline
+        )
         hint = "The cookie file could not be saved safely; retry after updating the app."
     elif any(
         term in searchable
@@ -169,9 +178,7 @@ def _requested_language(key: str, requested: list[str]) -> bool:
         return True
     code = _language_code(key)
     return any(
-        code == language
-        or code.startswith(f"{language}-")
-        or language.startswith(f"{code}-")
+        code == language or code.startswith(f"{language}-") or language.startswith(f"{code}-")
         for language in requested
         if language
     )
@@ -222,9 +229,7 @@ def plan_subtitles(
         ):
             continue
         if key.casefold().endswith("-orig") or any(
-            code == original
-            or code.startswith(f"{original}-")
-            or original.startswith(f"{code}-")
+            code == original or code.startswith(f"{original}-") or original.startswith(f"{code}-")
             for original in original_languages
         ):
             safe_auto.append(key)
@@ -520,7 +525,9 @@ class Downloader:
                 try:
                     cookie_copy.unlink(missing_ok=True)
                 except OSError as cleanup_error:
-                    _log.error("Could not remove incomplete temporary cookies copy: %s", cleanup_error)
+                    _log.error(
+                        "Could not remove incomplete temporary cookies copy: %s", cleanup_error
+                    )
                 raise yt_dlp.utils.DownloadError(
                     f"Could not make a private copy of the configured cookies file: {exc}"
                 ) from exc
@@ -1256,9 +1263,7 @@ class Downloader:
                 safe_line_start = len(output_lines)
                 downloaded_info: dict | None = None
                 try:
-                    downloaded_info = self._process_download_result(
-                        task, prefs, info, safe_opts
-                    )
+                    downloaded_info = self._process_download_result(task, prefs, info, safe_opts)
                     safe_error = self._subtitle_error_from_lines(output_lines[safe_line_start:])
                     if safe_error:
                         raise yt_dlp.utils.DownloadError(safe_error)
@@ -1278,7 +1283,9 @@ class Downloader:
                     ):
                         task.subtitle_state = "FAILED"
                         task.subtitle_reason = failure.headline
-                        task.warnings.append(f"Original/manual subtitles failed: {failure.headline}")
+                        task.warnings.append(
+                            f"Original/manual subtitles failed: {failure.headline}"
+                        )
                         _log.warning(
                             "Safe subtitles failed for %s; retrying media without subtitles",
                             task.url,
@@ -1307,9 +1314,7 @@ class Downloader:
                     output_lines,
                 )
                 if any("n challenge solving failed" in line.casefold() for line in output_lines):
-                    warning = (
-                        "Some formats may be missing; update the app/yt-dlp and check JavaScript runtime support."
-                    )
+                    warning = "Some formats may be missing; update the app/yt-dlp and check JavaScript runtime support."
                     if warning not in task.warnings:
                         task.warnings.append(warning)
                 if plan.translated_auto:
@@ -1330,7 +1335,9 @@ class Downloader:
                     task.warnings.append(task.subtitle_reason)
                     task.state = DownloadState.COMPLETED
                 else:
-                    task.state = DownloadState.PAUSED if pause_ev.is_set() else DownloadState.CANCELLED
+                    task.state = (
+                        DownloadState.PAUSED if pause_ev.is_set() else DownloadState.CANCELLED
+                    )
             else:
                 task.state = DownloadState.COMPLETED
                 task.progress = 1.0
@@ -1410,11 +1417,7 @@ class Downloader:
         out_dir = Path(prefs.output_dir)
         if not out_dir.exists():
             return
-        candidates = [
-            path
-            for ext in (".srt", ".vtt", ".ass")
-            for path in out_dir.glob(f"*{ext}")
-        ]
+        candidates = [path for ext in (".srt", ".vtt", ".ass") for path in out_dir.glob(f"*{ext}")]
         if candidates:
             candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
             task.output_path = str(candidates[0])
@@ -1567,7 +1570,6 @@ class Downloader:
             task.warnings.append(
                 "Requested dub not available for this video; original audio was used."
             )
-
 
     def _progress_hook(
         self, task: DownloadTask, cancel_ev: threading.Event, pause_ev: threading.Event

@@ -1443,7 +1443,6 @@ class DownloadPage(tk.Frame):
 
         def fetch() -> None:
             try:
-
                 ydl_opts = {
                     "skip_download": True,
                     "quiet": True,
@@ -1599,7 +1598,6 @@ class DownloadPage(tk.Frame):
 
         def fetch() -> None:
             try:
-
                 ydl_opts = {
                     "extract_flat": "in_playlist",
                     "skip_download": True,
