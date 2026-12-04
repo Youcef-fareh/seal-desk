@@ -537,12 +537,13 @@ def test_ffmpeg_utils():
 
 
 def test_updater_version_check():
-    assert CURRENT_VERSION == "1.5.7"
+    assert CURRENT_VERSION == "1.5.8"
     assert is_newer_version("v1.5.1") is False
     assert is_newer_version("v1.5.2") is False
     assert is_newer_version("v1.5.3") is False
     assert is_newer_version("v1.5.4") is False
-    assert is_newer_version("v1.5.8") is True
+    assert is_newer_version("v1.5.8") is False
+    assert is_newer_version("v1.5.9") is True
 
     assert _parse_version_tuple("v1.2.0") == (1, 2, 0)
     assert _parse_version_tuple("1.0.0") == (1, 0, 0)
